@@ -1,0 +1,62 @@
+[
+  {
+    "id": "q1",
+    "question": "What time does the build session start?",
+    "expect_file": "event_schedule.md",
+    "should_refuse": false
+  },
+  {
+    "id": "q2",
+    "question": "Where exactly is the event located?",
+    "expect_file": "venue_and_rules.md",
+    "should_refuse": false
+  },
+  {
+    "id": "q3",
+    "question": "What should participants bring with them?",
+    "expect_file": "venue_and_rules.md",
+    "should_refuse": false
+  },
+  {
+    "id": "q4",
+    "question": "How long do participants have for their presentations?",
+    "expect_file": "event_schedule.md",
+    "should_refuse": false
+  },
+  {
+    "id": "q5",
+    "question": "Are prizes awarded at this event?",
+    "expect_file": "faq.md",
+    "should_refuse": false
+  },
+  {
+    "id": "q6",
+    "question": "Who organizes the event?",
+    "expect_file": "faq.md",
+    "should_refuse": false
+  },
+  {
+    "id": "q7",
+    "question": "Is prior programming experience required?",
+    "expect_file": "faq.md",
+    "should_refuse": false
+  },
+  {
+    "id": "q8",
+    "question": "Who will win the UEFA Champions League in 2027?",
+    "expect_file": null,
+    "should_refuse": true
+  },
+  {
+    "id": "q9",
+    "question": "What is the weather forecast for Linz tomorrow?",
+    "expect_file": null,
+    "should_refuse": true
+  },
+  {
+    "id": "q10",
+    "question": "What is the airspeed velocity of an unladen swallow?",
+    "expect_file": null,
+    "should_refuse": true
+  }
+]
