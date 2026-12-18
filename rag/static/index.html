@@ -1,0 +1,624 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Grounded RAG Workbench</title>
+<style>
+  :root {
+    --bg: #0d1117; --panel: #161b22; --panel2: #1c2330; --border: #2d3340;
+    --text: #e6edf3; --muted: #8b949e; --accent: #58a6ff; --accent2: #3fb950;
+    --warn: #d29922; --danger: #f85149; --chip: #21262d;
+    --mono: "SF Mono", ui-monospace, Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    background: var(--bg); color: var(--text);
+    font: 15px/1.5 -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    display: flex; flex-direction: column;
+  }
+  /* ---------- header ---------- */
+  header {
+    display: flex; align-items: center; gap: 12px; padding: 10px 18px;
+    background: var(--panel); border-bottom: 1px solid var(--border);
+    flex-wrap: wrap;
+  }
+  .logo { display: flex; align-items: center; gap: 9px; font-weight: 650; letter-spacing: .2px; }
+  .logo .dot {
+    width: 11px; height: 11px; border-radius: 50%;
+    background: var(--accent2); box-shadow: 0 0 10px var(--accent2);
+  }
+  .pill {
+    font-size: 12px; padding: 3px 10px; border-radius: 999px;
+    background: var(--chip); border: 1px solid var(--border); color: var(--muted);
+    font-family: var(--mono);
+  }
+  .pill.mock { color: var(--warn); border-color: #6b5211; background: #231d07; }
+  .pill.ok { color: var(--accent2); }
+  .spacer { flex: 1; }
+  button {
+    font: inherit; font-size: 13px; cursor: pointer; border-radius: 7px;
+    border: 1px solid var(--border); background: var(--chip); color: var(--text);
+    padding: 6px 13px; transition: background .15s, border-color .15s;
+  }
+  button:hover { background: #263041; border-color: #3d4657; }
+  button.primary { background: #1f6feb; border-color: #1f6feb; }
+  button.primary:hover { background: #388bfd; }
+  button:disabled { opacity: .5; cursor: default; }
+  /* ---------- layout ---------- */
+  main { flex: 1; display: grid; grid-template-columns: 1fr 420px; min-height: 0; }
+  #chat-col { display: flex; flex-direction: column; min-width: 0; border-right: 1px solid var(--border); }
+  #messages { flex: 1; overflow-y: auto; padding: 22px 6% 12px; scroll-behavior: smooth; }
+  #sidebar { display: flex; flex-direction: column; min-width: 0; background: var(--panel); }
+  /* ---------- messages ---------- */
+  .msg { display: flex; gap: 12px; margin-bottom: 20px; max-width: 860px; }
+  .msg .avatar {
+    width: 30px; height: 30px; border-radius: 8px; flex: none;
+    display: flex; align-items: center; justify-content: center;
+    font-size: 14px; font-weight: 700;
+  }
+  .msg.user .avatar { background: #1f3a5f; color: #79b8ff; }
+  .msg.assistant .avatar { background: #17351f; color: #56d364; }
+  .msg.system .avatar { background: #3a2d12; color: #e3b341; }
+  .bubble { min-width: 0; flex: 1; }
+  .bubble .who { font-size: 12px; color: var(--muted); margin-bottom: 3px; font-weight: 600; }
+  .bubble .content {
+    background: var(--panel); border: 1px solid var(--border);
+    border-radius: 10px; padding: 11px 14px; white-space: pre-wrap; word-break: break-word;
+  }
+  .msg.user .bubble .content { background: var(--panel2); }
+  .content p { margin: 0 0 8px; } .content p:last-child { margin: 0; }
+  .cite {
+    display: inline-flex; align-items: center; justify-content: center;
+    min-width: 19px; height: 19px; padding: 0 5px; margin: 0 1px;
+    border-radius: 5px; font-size: 11px; font-family: var(--mono);
+    background: #12324f; color: #79b8ff; border: 1px solid #1f4b75;
+    cursor: pointer; vertical-align: baseline; line-height: 1;
+  }
+  .cite:hover { background: #1f6feb; color: #fff; }
+  .meta-row { display: flex; gap: 7px; align-items: center; margin-top: 7px; flex-wrap: wrap; }
+  .badge {
+    font-size: 11px; font-family: var(--mono); padding: 2px 8px;
+    border-radius: 999px; border: 1px solid var(--border); color: var(--muted);
+    background: var(--chip);
+  }
+  .badge.good { color: var(--accent2); border-color: #1f5c2e; }
+  .badge.warn { color: var(--warn); border-color: #6b5211; }
+  .badge.bad  { color: var(--danger); border-color: #7a2a26; }
+  .thumb { padding: 2px 9px; font-size: 12px; }
+  .thumb.used { background: #1f6feb; border-color: #1f6feb; }
+  .refusal {
+    border-left: 3px solid var(--warn); background: #1c1a10;
+    padding: 10px 13px; border-radius: 8px;
+  }
+  .refusal b { color: var(--warn); }
+  .streaming::after {
+    content: "▍"; color: var(--accent); animation: blink 1s steps(1) infinite;
+  }
+  @keyframes blink { 50% { opacity: 0; } }
+  /* ---------- empty state ---------- */
+  #empty { max-width: 760px; margin: 8vh auto 0; text-align: center; padding: 0 20px; }
+  #empty h1 { font-size: 26px; margin: 0 0 8px; }
+  #empty .sub { color: var(--muted); margin-bottom: 26px; }
+  .suggestions { display: flex; flex-wrap: wrap; gap: 9px; justify-content: center; }
+  .suggestions button {
+    text-align: left; padding: 9px 14px; border-radius: 9px; font-size: 13.5px;
+    background: var(--panel); max-width: 300px;
+  }
+  /* ---------- input ---------- */
+  #input-bar {
+    padding: 13px 6% 17px; background: linear-gradient(transparent, var(--bg) 30%);
+  }
+  #input-box {
+    display: flex; gap: 9px; align-items: flex-end;
+    background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 9px 10px;
+  }
+  #input-box:focus-within { border-color: var(--accent); }
+  textarea {
+    flex: 1; resize: none; border: 0; outline: 0; background: transparent;
+    color: var(--text); font: inherit; max-height: 140px; min-height: 24px; padding: 4px 5px;
+  }
+  #send { background: #1f6feb; border-color: #1f6feb; padding: 7px 17px; font-weight: 600; }
+  #send:hover { background: #388bfd; }
+  .hint { font-size: 11.5px; color: var(--muted); text-align: center; margin-top: 7px; }
+  /* ---------- sidebar ---------- */
+  .tabs { display: flex; border-bottom: 1px solid var(--border); }
+  .tabs button {
+    flex: 1; border: 0; border-radius: 0; background: transparent; padding: 11px;
+    color: var(--muted); font-weight: 600; font-size: 13.5px;
+    border-bottom: 2px solid transparent;
+  }
+  .tabs button.active { color: var(--text); border-bottom-color: var(--accent); background: var(--panel2); }
+  .tab-body { flex: 1; overflow-y: auto; padding: 14px 15px; display: none; }
+  .tab-body.active { display: block; }
+  .src-item {
+    border: 1px solid var(--border); background: var(--panel2); border-radius: 9px;
+    padding: 9px 11px; margin-bottom: 8px; cursor: pointer; transition: border-color .15s;
+  }
+  .src-item:hover, .src-item.active { border-color: var(--accent); }
+  .src-item .file { font-size: 12.5px; font-weight: 650; font-family: var(--mono); color: #79b8ff; }
+  .src-item .meta { font-size: 11.5px; color: var(--muted); margin-top: 2px; }
+  .src-item .snip { font-size: 12.5px; color: var(--muted); margin-top: 5px; line-height: 1.45; }
+  .score { float: right; font-size: 10.5px; font-family: var(--mono); color: var(--accent2); }
+  #source-view {
+    border-top: 1px dashed var(--border); margin-top: 12px; padding-top: 11px;
+    display: none;
+  }
+  #source-view .doc { font-family: var(--mono); font-size: 12px; color: var(--accent); margin-bottom: 7px; }
+  #source-view .body {
+    font-size: 13px; background: #0a0e14; border: 1px solid var(--border);
+    border-radius: 8px; padding: 11px; white-space: pre-wrap; word-break: break-word;
+    max-height: 340px; overflow-y: auto; line-height: 1.55;
+  }
+  mark { background: #7a5a11; color: #ffd866; border-radius: 3px; padding: 0 1px; }
+  .side-empty { color: var(--muted); font-size: 13px; text-align: center; padding: 40px 12px; }
+  /* ---------- eval ---------- */
+  .eval-toolbar { display: flex; gap: 9px; align-items: center; margin-bottom: 12px; }
+  table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  th { text-align: left; color: var(--muted); font-weight: 600; padding: 6px 6px; border-bottom: 1px solid var(--border); }
+  td { padding: 7px 6px; border-bottom: 1px solid #21262d; vertical-align: top; }
+  td.q { color: var(--text); }
+  .yn { font-family: var(--mono); font-weight: 700; }
+  .yn.y { color: var(--accent2); } .yn.n { color: var(--danger); }
+  #eval-summary {
+    display: none; gap: 8px; margin-top: 12px;
+  }
+  #eval-summary .stat {
+    flex: 1; background: var(--panel2); border: 1px solid var(--border);
+    border-radius: 9px; padding: 10px; text-align: center;
+  }
+  #eval-summary .num { font-size: 21px; font-weight: 700; font-family: var(--mono); }
+  #eval-summary .lbl { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .5px; }
+  #summary-row { display: flex; }
+  /* ---------- toast ---------- */
+  #toast {
+    position: fixed; bottom: 22px; left: 50%; transform: translateX(-50%) translateY(20px);
+    background: var(--panel2); border: 1px solid var(--border); color: var(--text);
+    padding: 10px 18px; border-radius: 9px; font-size: 13.5px; opacity: 0;
+    transition: all .25s; pointer-events: none; z-index: 50; max-width: 80vw;
+  }
+  #toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+  @media (max-width: 980px) {
+    main { grid-template-columns: 1fr; }
+    #sidebar { display: none; }
+  }
+</style>
+</head>
+<body>
+
+<header>
+  <div class="logo"><span class="dot"></span> Grounded RAG Workbench</div>
+  <span class="pill" id="pill-status">connecting…</span>
+  <span class="pill mock" id="pill-mock" style="display:none">MOCK MODE</span>
+  <div class="spacer"></div>
+  <button id="btn-upload" title="Upload PDF / Markdown / TXT">⬆ Upload</button>
+  <button id="btn-rescan" title="Re-scan the data/ directory">↻ Rescan</button>
+  <input type="file" id="file-input" accept=".pdf,.md,.markdown,.txt" multiple hidden>
+</header>
+
+<main>
+  <!-- ================= CHAT ================= -->
+  <section id="chat-col">
+    <div id="messages">
+      <div id="empty">
+        <h1>Ask the documents.</h1>
+        <div class="sub">Answers come from your indexed corpus only — every claim is
+          clickable back to its source page, and out-of-scope questions are refused.</div>
+        <div class="suggestions" id="suggestions">
+          <button>What time does the build session start?</button>
+          <button>Where exactly is the event located?</button>
+          <button>Are prizes awarded at this event?</button>
+          <button>What is the weather forecast for Linz tomorrow?</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="input-bar">
+      <div id="input-box">
+        <textarea id="input" rows="1" placeholder="Ask a question about your documents… (Enter to send, Shift+Enter for newline)"></textarea>
+        <button id="send">Ask</button>
+      </div>
+      <div class="hint">Retrieval → grounded answer → click <span class="cite">1</span> to verify against the source.</div>
+    </div>
+  </section>
+
+  <!-- ================= SIDEBAR ================= -->
+  <aside id="sidebar">
+    <div class="tabs">
+      <button class="active" data-tab="sources">Sources</button>
+      <button data-tab="eval">Eval harness</button>
+    </div>
+
+    <div class="tab-body active" id="tab-sources">
+      <div id="src-list"><div class="side-empty">Retrieval results will appear here after your first question.</div></div>
+      <div id="source-view">
+        <div class="doc" id="sv-doc"></div>
+        <div class="body" id="sv-body"></div>
+      </div>
+    </div>
+
+    <div class="tab-body" id="tab-eval">
+      <div class="eval-toolbar">
+        <button class="primary" id="btn-eval">▶ Run eval</button>
+        <span class="pill" id="eval-state">idle</span>
+      </div>
+      <table>
+        <thead><tr><th>#</th><th>Question</th><th>Retr.</th><th>Ans.</th><th>ms</th></tr></thead>
+        <tbody id="eval-rows"></tbody>
+      </table>
+      <div id="eval-summary">
+        <div class="stat"><div class="num" id="s-retr">–</div><div class="lbl">Retrieval</div></div>
+        <div class="stat"><div class="num" id="s-acc">–</div><div class="lbl">Accuracy</div></div>
+        <div class="stat"><div class="num" id="s-ref">–</div><div class="lbl">Refusals</div></div>
+      </div>
+    </div>
+  </aside>
+</main>
+
+<div id="toast"></div>
+
+<script>
+"use strict";
+const $ = (sel) => document.querySelector(sel);
+const messagesEl = $("#messages");
+let history = [];          // {role, content}
+let busy = false;
+let lastHits = [];         // retrieval results of current answer (rank order)
+let currentQuestion = "";
+
+/* ---------------- utilities ---------------- */
+function esc(s) {
+  return String(s).replace(/[&<>"']/g, (c) =>
+    ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+function toast(msg, ms = 2600) {
+  const el = $("#toast");
+  el.textContent = msg;
+  el.classList.add("show");
+  clearTimeout(el._t);
+  el._t = setTimeout(() => el.classList.remove("show"), ms);
+}
+function hideEmpty() { const e = $("#empty"); if (e) e.remove(); }
+function scrollDown() { messagesEl.scrollTop = messagesEl.scrollHeight; }
+
+async function readSSE(url, body, onEvent) {
+  const resp = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  if (!resp.ok || !resp.body) {
+    let detail = resp.statusText;
+    try { detail = (await resp.json()).detail || detail; } catch (_) {}
+    throw new Error(detail);
+  }
+  const reader = resp.body.getReader();
+  const decoder = new TextDecoder();
+  let buf = "";
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buf += decoder.decode(value, { stream: true });
+    let idx;
+    while ((idx = buf.indexOf("\n\n")) >= 0) {
+      const raw = buf.slice(0, idx);
+      buf = buf.slice(idx + 2);
+      for (const line of raw.split("\n")) {
+        if (line.startsWith("data: ")) onEvent(JSON.parse(line.slice(6)));
+      }
+    }
+  }
+}
+
+function contentWords(q) {
+  const stop = new Set(["the","and","for","are","but","not","you","all","can","what","when","where","who","how","does","did","this","that","with","have","from","they","your","will","would","could","should","about","which","there","their","into","than","then","also","just","like","more","some","time","very"]);
+  return [...new Set((q.toLowerCase().match(/[a-z0-9äöüß]{4,}/g) || []).filter(w => !stop.has(w)))];
+}
+
+/* ---------------- rendering ---------------- */
+function renderAnswerText(text) {
+  let html = esc(text);
+  html = html.replace(/\[(\d{1,2})\]/g,
+    (_, n) => `<button class="cite" data-rank="${n}" title="Show source ${n}">${n}</button>`);
+  return html;
+}
+
+function renderSourceHighlight(text, question) {
+  const escaped = esc(text);
+  const words = contentWords(question).slice(0, 14);
+  if (!words.length) return escaped;
+  const pattern = words.map(w => w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
+  try {
+    return escaped.replace(new RegExp(`(${pattern})`, "gi"), "<mark>$1</mark>");
+  } catch (_) { return escaped; }
+}
+
+function addMessage(role, html, { streaming = false } = {}) {
+  hideEmpty();
+  const who = role === "user" ? "You" : role === "assistant" ? "Grounded RAG" : "System";
+  const wrap = document.createElement("div");
+  wrap.className = `msg ${role}`;
+  wrap.innerHTML = `
+    <div class="avatar">${role === "user" ? "U" : role === "assistant" ? "R" : "!"}</div>
+    <div class="bubble">
+      <div class="who">${who}</div>
+      <div class="content${streaming ? " streaming" : ""}">${html}</div>
+    </div>`;
+  messagesEl.appendChild(wrap);
+  scrollDown();
+  return wrap.querySelector(".content");
+}
+
+function updateBubble(el, html) {
+  el.innerHTML = html;
+  scrollDown();
+}
+
+function addMetaRow(bubble, done) {
+  const row = document.createElement("div");
+  row.className = "meta-row";
+  const labels = {
+    fully_supported: ["good", "✓ fully supported"],
+    partially_supported: ["warn", "⚠ partially supported"],
+    uncited: ["bad", "✗ no citations"],
+    refused: ["warn", "⛔ refused"],
+  };
+  const [cls, label] = labels[done.support] || ["", done.support];
+  let html = `<span class="badge ${cls}">${label}</span>`;
+  if (done.citations && done.citations.length)
+    html += `<span class="badge">${done.citations.map(c => "[" + c + "]").join(" ")}</span>`;
+  html += `<span class="badge">${done.latency_ms} ms</span>`;
+  html += `
+    <button class="thumb" data-v="up" title="Helpful">👍</button>
+    <button class="thumb" data-v="down" title="Not helpful">👎</button>`;
+  row.innerHTML = html;
+  bubble.parentElement.appendChild(row);
+
+  row.querySelectorAll(".thumb").forEach(btn => {
+    btn.addEventListener("click", async () => {
+      row.querySelectorAll(".thumb").forEach(b => b.classList.remove("used"));
+      btn.classList.add("used");
+      try {
+        await fetch("/api/feedback", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            verdict: btn.dataset.v,
+            message: currentQuestion,
+            answer: bubble.dataset.raw || "",
+            citation_ids: done.citations || [],
+          }),
+        });
+        toast("Feedback logged — thanks!");
+      } catch (e) { toast("Feedback failed: " + e.message); }
+    });
+  });
+}
+
+/* ---------------- sources panel ---------------- */
+function renderHits(hits) {
+  lastHits = hits;
+  const list = $("#src-list");
+  if (!hits.length) {
+    list.innerHTML = `<div class="side-empty">Nothing retrieved for this question.</div>`;
+    return;
+  }
+  list.innerHTML = hits.map(h => `
+    <div class="src-item" data-rank="${h.rank}">
+      <span class="score">${h.score.toFixed(3)}</span>
+      <div class="file">[${h.rank}] ${esc(h.file)}</div>
+      <div class="meta">page ${h.page}${h.section ? " · " + esc(h.section) : ""} · bm25 ${h.bm25.toFixed(2)} · vec ${h.vec.toFixed(2)}</div>
+      <div class="snip">${esc(h.snippet)}</div>
+    </div>`).join("");
+  list.querySelectorAll(".src-item").forEach(item => {
+    item.addEventListener("click", () => showSource(Number(item.dataset.rank)));
+  });
+}
+
+async function showSource(rank) {
+  const hit = lastHits.find(h => h.rank === rank);
+  if (!hit) return;
+  document.querySelectorAll(".src-item").forEach(i =>
+    i.classList.toggle("active", Number(i.dataset.rank) === rank));
+  const view = $("#source-view");
+  view.style.display = "block";
+  $("#sv-doc").textContent = `[${rank}] ${hit.file} — page ${hit.page}${hit.section ? " · " + hit.section : ""}`;
+  $("#sv-body").innerHTML = `<span style="color:var(--muted)">loading…</span>`;
+  try {
+    const resp = await fetch(`/api/chunks/${hit.id}`);
+    if (!resp.ok) throw new Error("not found");
+    const chunk = await resp.json();
+    $("#sv-body").innerHTML = renderSourceHighlight(chunk.text, currentQuestion);
+  } catch (e) {
+    $("#sv-body").textContent = hit.snippet + " …";
+  }
+}
+
+/* ---------------- chat ---------------- */
+async function ask(question) {
+  if (busy || !question.trim()) return;
+  busy = true;
+  $("#send").disabled = true;
+  currentQuestion = question.trim();
+
+  addMessage("user", esc(currentQuestion));
+  history.push({ role: "user", content: currentQuestion });
+
+  const bubble = addMessage("assistant", "", { streaming: true });
+  let raw = "";
+  let hits = [];
+  let done = null;
+  let failed = false;
+
+  try {
+    await readSSE("/api/chat", { message: currentQuestion, history: history.slice(0, -1) }, (ev) => {
+      if (ev.type === "retrieval") {
+        renderHits(ev.hits);
+      } else if (ev.type === "token") {
+        raw += ev.text;
+        bubble.dataset.raw = raw;
+        updateBubble(bubble, renderAnswerText(raw));
+      } else if (ev.type === "done") {
+        done = ev;
+      } else if (ev.type === "error") {
+        failed = true;
+        updateBubble(bubble, `<span style="color:var(--danger)">⚠ ${esc(ev.message)}</span>`);
+      }
+    });
+  } catch (e) {
+    failed = true;
+    updateBubble(bubble, `<span style="color:var(--danger)">⚠ ${esc(e.message)}</span>`);
+  }
+
+  bubble.classList.remove("streaming");
+
+  if (done) {
+    if (done.refused) {
+      const reason = done.reason || "The documents don't contain an answer to this question.";
+      updateBubble(bubble, `
+        <div class="refusal"><b>NOT IN DOCUMENTS</b><br>${esc(reason)}
+        <div style="color:var(--muted);font-size:12.5px;margin-top:6px">
+          No outside knowledge was used — ask something covered by the indexed files.</div></div>`);
+      history.push({ role: "assistant", content: "Refused: " + reason });
+    } else if (raw) {
+      bubble.dataset.raw = raw;
+      updateBubble(bubble, renderAnswerText(raw));
+      history.push({ role: "assistant", content: raw });
+      addMetaRow(bubble, done);
+    }
+    bubble.querySelectorAll(".cite").forEach(chip => {
+      chip.addEventListener("click", () => showSource(Number(chip.dataset.rank)));
+    });
+  } else if (!failed && raw) {
+    history.push({ role: "assistant", content: raw });
+  }
+
+  busy = false;
+  $("#send").disabled = false;
+  scrollDown();
+}
+
+/* ---------------- eval ---------------- */
+async function runEval() {
+  const btn = $("#btn-eval");
+  if (btn.disabled) return;
+  btn.disabled = true;
+  $("#eval-state").textContent = "running…";
+  $("#eval-rows").innerHTML = "";
+  $("#eval-summary").style.display = "none";
+  try {
+    await readSSE("/api/eval/run", {}, (ev) => {
+      if (ev.type === "row") {
+        const r = ev.row;
+        const tr = document.createElement("tr");
+        tr.innerHTML = `
+          <td>${esc(r.id)}</td>
+          <td class="q" title="${esc(r.question)}">${esc(r.question.slice(0, 46))}${r.question.length > 46 ? "…" : ""}
+              ${r.refused ? `<div style="color:var(--muted);font-size:11px">refused</div>` : ""}</td>
+          <td class="yn ${r.retrieved_ok ? "y" : "n"}">${r.retrieved_ok ? "✓" : "✗"}</td>
+          <td class="yn ${r.generation_ok ? "y" : "n"}">${r.generation_ok ? "✓" : "✗"}</td>
+          <td style="color:var(--muted)">${r.latency_ms}</td>`;
+        $("#eval-rows").appendChild(tr);
+      } else if (ev.type === "summary") {
+        $("#s-retr").textContent = ev.retrieval_hit_rate == null ? "–" : Math.round(ev.retrieval_hit_rate * 100) + "%";
+        $("#s-acc").textContent = ev.answer_accuracy == null ? "–" : Math.round(ev.answer_accuracy * 100) + "%";
+        $("#s-ref").textContent = ev.refusal_accuracy == null ? "–" : Math.round(ev.refusal_accuracy * 100) + "%";
+        $("#eval-summary").style.display = "flex";
+        $("#eval-state").textContent = `${ev.total} questions`;
+      } else if (ev.type === "error") {
+        $("#eval-state").textContent = "error";
+        toast(ev.message);
+      }
+    });
+    if ($("#eval-state").textContent === "running…") $("#eval-state").textContent = "done";
+  } catch (e) {
+    $("#eval-state").textContent = "failed";
+    toast("Eval failed: " + e.message);
+  }
+  btn.disabled = false;
+}
+
+/* ---------------- ingest ---------------- */
+async function rescan() {
+  const btn = $("#btn-rescan");
+  btn.disabled = true;
+  btn.textContent = "… indexing";
+  try {
+    const rep = await (await fetch("/api/ingest", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" })).json();
+    if (rep.errors && rep.errors.length) toast("Ingest finished with errors: " + rep.errors[0], 4000);
+    else toast(`Indexed ${rep.chunks_added} new chunks from ${rep.files_scanned} files (${rep.duration_ms} ms)`);
+    refreshStatus();
+  } catch (e) { toast("Ingest failed: " + e.message); }
+  btn.disabled = false;
+  btn.textContent = "↻ Rescan";
+}
+
+async function uploadFiles(files) {
+  if (!files.length) return;
+  for (const file of files) {
+    const fd = new FormData();
+    fd.append("file", file);
+    try {
+      const resp = await fetch("/api/upload", { method: "POST", body: fd });
+      const body = await resp.json().catch(() => ({}));
+      if (!resp.ok) throw new Error(body.detail || resp.statusText);
+      toast(`Ingested ${file.name}: +${body.chunks_added} chunks`);
+    } catch (e) { toast(`${file.name} failed: ${e.message}`, 4000); }
+  }
+  refreshStatus();
+}
+
+async function refreshStatus() {
+  try {
+    const s = await (await fetch("/api/status")).json();
+    $("#pill-status").textContent =
+      `${s.indexed} chunks · ${s.files} files · ${s.chat_model}`;
+    $("#pill-status").classList.toggle("ok", s.index_ready);
+    $("#pill-mock").style.display = s.mock ? "" : "none";
+  } catch (_) {
+    $("#pill-status").textContent = "server unreachable";
+  }
+}
+
+/* ---------------- wiring ---------------- */
+$("#send").addEventListener("click", () => {
+  const val = $("#input").value;
+  $("#input").value = "";
+  $("#input").style.height = "auto";
+  ask(val);
+});
+$("#input").addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !e.shiftKey) {
+    e.preventDefault();
+    $("#send").click();
+  }
+});
+$("#input").addEventListener("input", function () {
+  this.style.height = "auto";
+  this.style.height = Math.min(this.scrollHeight, 140) + "px";
+});
+$("#suggestions").addEventListener("click", (e) => {
+  if (e.target.tagName === "BUTTON") ask(e.target.textContent);
+});
+$("#btn-rescan").addEventListener("click", rescan);
+$("#btn-upload").addEventListener("click", () => $("#file-input").click());
+$("#file-input").addEventListener("change", function () {
+  uploadFiles(this.files);
+  this.value = "";
+});
+$("#btn-eval").addEventListener("click", runEval);
+document.querySelectorAll(".tabs button").forEach(btn => {
+  btn.addEventListener("click", () => {
+    document.querySelectorAll(".tabs button").forEach(b => b.classList.remove("active"));
+    document.querySelectorAll(".tab-body").forEach(b => b.classList.remove("active"));
+    btn.classList.add("active");
+    $("#tab-" + btn.dataset.tab).classList.add("active");
+  });
+});
+
+refreshStatus();
+setInterval(refreshStatus, 15000);
+</script>
+</body>
+</html>
