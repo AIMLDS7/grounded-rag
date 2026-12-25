@@ -8,3 +8,4 @@ var/
 *.sqlite3*
 .DS_Store
 .upload-*
+_site/

@@ -3,6 +3,8 @@ updates:
   - package-ecosystem: pip
     directory: /
     schedule: {interval: monthly}
+    # The app supports Python 3.11, so only raise a minimum version when it is really needed.
+    versioning-strategy: increase-if-necessary
     groups: {python: {patterns: ["*"]}}
   - package-ecosystem: github-actions
     directory: /

@@ -17,4 +17,5 @@ ignore = [
 
 [tool.ruff.lint.per-file-ignores]
 "tests/*" = ["S101", "S105", "S106"]
+"demo/build.py" = ["S603"]
 "start.py" = ["S603", "UP036"]  # it runs before the Python version is known

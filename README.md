@@ -1,8 +1,23 @@
-# Grounded RAG Workbench
+<div align="center">
+
+<img src="docs/banner.svg" width="100%" alt="Grounded RAG Workbench. Ask your documents. See the exact sentence behind every answer.">
+
+<h1>Grounded RAG Workbench</h1>
 
 [![CI](https://github.com/AIMLDS7/grounded-rag/actions/workflows/ci.yml/badge.svg)](https://github.com/AIMLDS7/grounded-rag/actions/workflows/ci.yml)
+[![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
+[![FastAPI](https://img.shields.io/badge/FastAPI-009688?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
+[![SQLite](https://img.shields.io/badge/SQLite-003B57?logo=sqlite&logoColor=white)](https://www.sqlite.org/)
+[![Docker](https://img.shields.io/badge/Docker-2496ED?logo=docker&logoColor=white)](#docker)
+[![License: MIT](https://img.shields.io/badge/License-MIT-1a2140)](LICENSE)
+
+[Run it](#run-it) · [How it works](#how-it-works) · [Design decisions](#design-decisions) · [Evaluation](#evaluation) · [Put it online](#put-it-online) · [API](#api) · [Limits](#limits)
+
+</div>
 
 Ask questions about your own PDF, Markdown and text files. Every answer cites its sources, and one click shows the exact sentence in the document. If the documents don't contain the answer, the app says so.
+
+Language models write fluent answers whether or not the facts are there. This app checks each sentence of an answer against the passage it cites, shows you both side by side, and measures how often it gets things right.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/ask-dark.png">
@@ -48,6 +63,18 @@ The check compares words and figures, so it catches an invented number or a cita
 
 Everything is stored in one SQLite file: text, keyword index, embeddings and feedback. Embeddings are saved per passage, so editing one paragraph of a long file pays for one new embedding.
 
+## Design decisions
+
+**Why check answers with word and number matching, when a second model could judge them?** It costs nothing, takes milliseconds, and gives the same result every time. It can also point to the exact characters in the source, which is what the yellow marking shows. The price is that it can't follow meaning.
+
+**Why SQLite, when there are vector databases?** The text, the keyword index and the embeddings have to stay in step when a file changes. In one file they do, because they are updated together. Installing the app also stays a single command.
+
+**Why refuse so readily?** A wrong answer that looks sourced does more harm than a refusal. The offline threshold was picked on the development questions as the setting with no wrong answers there, at the cost of refusing some it could have answered.
+
+**Why hold questions back?** Scores on questions you tuned against say little about new ones. CI runs both groups and fails when the overall score or the refusals fall below a set minimum.
+
+**Why plain JavaScript?** The interface is one page. Without a framework there is no build step, and nothing to upgrade.
+
 ## Evaluation
 
 `eval/questions.json` holds 48 questions with known answers. Fifteen of them can't be answered from the documents and must be refused. Run them on the Evaluation page or in a terminal:
@@ -80,6 +107,9 @@ Answers that people mark as wrong can become test questions too. `python -m rag 
 
 Set these in `.env` or as environment variables. All of them are optional.
 
+<details>
+<summary>All settings</summary>
+
 | Variable | Default | What it does |
 |---|---|---|
 | `OPENAI_API_KEY` | | Turns on written answers and real embeddings |
@@ -101,7 +131,30 @@ Set these in `.env` or as environment variables. All of them are optional.
 | `RAG_MAX_UPLOAD_MB` | `25` | Largest upload |
 | `RAG_HOST`, `RAG_PORT` | `127.0.0.1`, `8000` | Address of the local server |
 
+</details>
+
 ## Put it online
+
+| Option | Cost | Written answers | Keeps uploads | Good for |
+|---|---|---|---|---|
+| [GitHub Pages](#github-pages) | Free | No | No | A public demo |
+| [Render](#render) | Free plan | Yes, with your key | No | A private app to share |
+| [Docker](#docker) | Your server | Yes, with your key | Yes, with volumes | Daily use |
+
+### GitHub Pages
+
+The offline mode can run without any server. `demo/build.py` packs the same Python code and the same interface into a static site, and [Pyodide](https://pyodide.org) runs it inside the visitor's browser. Files a visitor adds stay on their computer and are gone after a reload.
+
+In your fork, open Settings, then Pages, and choose GitHub Actions as the source. Then run the Demo workflow on the Actions tab. After that it updates with every push to `main`. To try it on your own computer:
+
+```bash
+python demo/build.py
+python -m http.server --directory _site
+```
+
+Then open http://localhost:8000.
+
+### Before you run a public server
 
 Set `RAG_ACCESS_TOKEN` first. Without it, anyone who finds the address can upload files and spend your API credit. To let someone in without typing the token, send them `https://your-address/?token=YOUR_TOKEN`.
 
@@ -116,7 +169,9 @@ Uploads and the index live inside the container. Mount volumes at `/app/data` an
 
 ### Render
 
-Choose New, then Blueprint, and pick this repository. `render.yaml` does the rest and generates an access token, which you'll find under Environment. Free instances sleep after 15 minutes without visitors and take about a minute to wake. They also lose uploaded files when they restart, so commit the documents you want to keep to `data`.
+[![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/AIMLDS7/grounded-rag)
+
+The button opens Render with this repository filled in. `render.yaml` does the rest and generates an access token, which you'll find under Environment. Free instances sleep after 15 minutes without visitors and take about a minute to wake. They also lose uploaded files when they restart, so commit the documents you want to keep to `data`.
 
 ### Hugging Face Spaces
 
@@ -155,7 +210,7 @@ ruff check .
 python -m rag ask "Who can clear a red alarm?"
 ```
 
-CI runs the tests on Linux and Windows, builds the Docker image, and fails if the offline scores drop.
+CI runs the tests on Linux and Windows, checks the offline scores and builds the Docker image.
 
 ```
 rag/
@@ -171,6 +226,11 @@ rag/
   api.py         HTTP, login, uploads
   __main__.py    command line
   static/        web interface: plain HTML, CSS and JavaScript, no build step
+demo/            packs the app into a static site that runs in the browser
+eval/            questions with known answers
+data/            your documents; the samples describe an invented site
+tests/           69 tests, including a stand-in for the model server
+start.py         one-command setup and launch
 ```
 
 ## Limits
@@ -179,4 +239,16 @@ rag/
 - Tables and columns in PDFs come out as plain lines, so check figures from tables against the original.
 - Search keeps all embeddings in memory. In a test with 20,000 passages in offline mode, a search took about 11 ms on two CPU cores. Far beyond that, use a vector database.
 - There is one shared set of documents and one shared token. It has no user accounts.
-- The fonts, Atkinson Hyperlegible Next and Literata, are included under the SIL Open Font License.
+
+## Next steps
+
+- [ ] Score the model path with a real model and publish the numbers beside the offline ones
+- [ ] Read scanned PDFs with OCR
+- [ ] Keep the rows and columns of tables in PDFs
+- [ ] Judge meaning as well as words, as an optional second check
+
+Ideas and bug reports are welcome as [issues](https://github.com/AIMLDS7/grounded-rag/issues). For a wrong answer, please include the question and the passage it should have found.
+
+## License
+
+[MIT](LICENSE). The fonts, Atkinson Hyperlegible Next and Literata, are included under the SIL Open Font License.
