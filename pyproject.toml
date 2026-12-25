@@ -1,0 +1,20 @@
+# Tool settings only. The app runs from this folder, so there is nothing to build or install.
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "SIM", "C4", "RET", "PT", "ASYNC", "S"]
+ignore = [
+  "S608",    # the SQL built with f-strings only inserts constants and placeholders
+  "SIM905",  # word lists read better as text
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S101", "S105", "S106"]
+"start.py" = ["S603", "UP036"]  # it runs before the Python version is known

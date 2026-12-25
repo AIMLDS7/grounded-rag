@@ -1,92 +1,99 @@
-"""Hybrid retrieval: BM25 + dense cosine, fused with Reciprocal Rank Fusion."""
+"""Hybrid search: BM25 from SQLite plus cosine similarity, merged by rank."""
 
 from __future__ import annotations
 
-import re
+import logging
+from dataclasses import dataclass
+from typing import Any
 
 import numpy as np
-from rank_bm25 import BM25Plus
 
 from .embed import Embedder
-from .models import Chunk, Hit
+from .store import Chunk, Store
 
-_TOKEN_RE = re.compile(r"[a-z0-9äöüß]{2,}")
+log = logging.getLogger(__name__)
+
 RRF_K = 60
+POOL = 30  # candidates taken from each ranking before merging
 
 
-def tokenize(text: str) -> list[str]:
-    return _TOKEN_RE.findall(text.lower())
+@dataclass(frozen=True)
+class Hit:
+    chunk: Chunk
+    rank: int  # 1-based, and the number used in [n] citations
+    score: float
+    keyword_rank: int | None
+    vector_rank: int | None
+
+    def to_public(self) -> dict[str, Any]:
+        return {
+            "rank": self.rank,
+            "id": self.chunk.id,
+            "file": self.chunk.file,
+            "page": self.chunk.page,
+            "section": self.chunk.section,
+            "text": self.chunk.text,
+            "score": round(self.score, 4),
+            "keyword_rank": self.keyword_rank,
+            "vector_rank": self.vector_rank,
+        }
 
 
-def rrf(rankings: list[list[int]], k: int = RRF_K) -> dict[int, float]:
-    """Reciprocal Rank Fusion over 0-based index rankings (best first)."""
+def fuse(*rankings: list[int], k: int = RRF_K) -> list[tuple[int, float]]:
+    """Reciprocal Rank Fusion. Ranks are comparable across methods; raw scores are not."""
     scores: dict[int, float] = {}
     for ranking in rankings:
-        for rank, idx in enumerate(ranking, start=1):
-            scores[idx] = scores.get(idx, 0.0) + 1.0 / (k + rank)
-    return scores
+        for rank, item in enumerate(ranking, start=1):
+            scores[item] = scores.get(item, 0.0) + 1.0 / (k + rank)
+    return sorted(scores.items(), key=lambda pair: (-pair[1], pair[0]))
 
 
-class HybridIndex:
-    """In-memory search over all indexed chunks.
+class HybridSearch:
+    """A read-only snapshot of the vectors. Indexing builds a new one and swaps it in."""
 
-    Both rankings are computed over the same id-ordered corpus; results are
-    fused with RRF, which is scale-free and needs no score calibration.
-    """
-
-    def __init__(self, chunks: list[Chunk], matrix: np.ndarray, embedder: Embedder) -> None:
-        if len(chunks) != matrix.shape[0]:
-            raise ValueError(
-                f"Index misaligned: {len(chunks)} chunks vs {matrix.shape[0]} vectors"
-            )
-        self.chunks = chunks
-        self.matrix = matrix
+    def __init__(self, store: Store, embedder: Embedder) -> None:
+        self.store = store
         self.embedder = embedder
-        self._corpus_tokens = [tokenize(c.text) for c in chunks]
-        # BM25Plus keeps term weights non-negative even on tiny corpora, where
-        # the classic BM25 idf estimate goes negative and ranking becomes noise.
-        self.bm25 = BM25Plus(self._corpus_tokens) if chunks else None
+        self.ids, self.matrix = store.load_vectors(embedder.name)
 
-    def __len__(self) -> int:
-        return len(self.chunks)
+    def search(self, query: str, top_k: int) -> list[Hit]:
+        keyword = self.store.keyword_search(query, POOL)
+        vector = self._vector_search(query)
+        fused = fuse(keyword, vector)
 
-    def search(self, query: str, top_k: int = 5) -> list[Hit]:
-        if not self.chunks or self.bm25 is None:
-            return []
-
-        q_tokens = tokenize(query)
-        bm25_scores = np.asarray(
-            self.bm25.get_scores(q_tokens) if q_tokens else np.zeros(len(self.chunks)),
-            dtype=np.float64,
-        )
-        bm25_scores = np.clip(bm25_scores, 0.0, None)
-        query_vec = self.embedder.embed([query])[0]
-        vec_scores = np.asarray(self.matrix @ query_vec, dtype=np.float64)
-
-        bm25_order = _order(bm25_scores)
-        vec_order = _order(vec_scores)
-        fused = rrf([bm25_order, vec_order])
-
-        ranked = sorted(fused.items(), key=lambda kv: (-kv[1], kv[0]))[:top_k]
+        found = {c.id: c for c in self.store.chunks([i for i, _ in fused])}
         hits: list[Hit] = []
-        for rank, (idx, score) in enumerate(ranked, start=1):
-            chunk = self.chunks[idx]
+        seen: set[str] = set()
+        for chunk_id, score in fused:
+            chunk = found.get(chunk_id)  # missing if it was re-indexed a moment ago
+            if chunk is None or chunk.hash in seen:
+                continue
+            seen.add(chunk.hash)
             hits.append(
                 Hit(
-                    chunk_id=chunk.id,
-                    file=chunk.file,
-                    page=chunk.page,
-                    section=chunk.section,
-                    text=chunk.text,
-                    score=float(score),
-                    bm25=float(bm25_scores[idx]),
-                    vec=float(vec_scores[idx]),
-                    rank=rank,
+                    chunk=chunk,
+                    rank=len(hits) + 1,
+                    score=score,
+                    keyword_rank=_rank(keyword, chunk_id),
+                    vector_rank=_rank(vector, chunk_id),
                 )
             )
+            if len(hits) == top_k:
+                break
         return hits
 
+    def _vector_search(self, query: str) -> list[int]:
+        if not len(self.ids):
+            return []
+        try:
+            vector = self.embedder.embed([query])[0]
+        except Exception:
+            log.exception("Embedding the question failed; using keyword search only")
+            return []
+        scores = self.matrix @ vector
+        best = np.argsort(-scores, kind="stable")[:POOL]
+        return [int(self.ids[i]) for i in best if scores[i] > self.embedder.min_score]
 
-def _order(scores: np.ndarray) -> list[int]:
-    """Descending ranking; ties broken by corpus position for determinism."""
-    return sorted(range(len(scores)), key=lambda i: (-scores[i], i))
+
+def _rank(ranking: list[int], item: int) -> int | None:
+    return ranking.index(item) + 1 if item in ranking else None

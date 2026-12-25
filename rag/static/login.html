@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Sign in to Grounded RAG Workbench</title>
+<link rel="icon" href="/static/icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body class="login">
+<main>
+  <form method="post" action="/api/login">
+    <img src="/static/icon.svg" alt="" width="44" height="44">
+    <h1>Grounded RAG Workbench</h1>
+    <p id="wrong" class="wrong">That token didn't match. Check it and try again.</p>
+    <label for="token">Access token</label>
+    <input type="password" id="token" name="token" autocomplete="current-password" required autofocus>
+    <button class="primary">Sign in</button>
+  </form>
+</main>
+</body>
+</html>

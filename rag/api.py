@@ -1,272 +1,213 @@
-"""FastAPI application: REST endpoints + SSE streams + static UI."""
+"""HTTP layer: JSON endpoints, two event streams, uploads and the web interface."""
 
 from __future__ import annotations
 
+import hashlib
 import hmac
 import json
 import logging
+import re
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from dataclasses import asdict
 from pathlib import Path
-from typing import Any, AsyncIterator
+from typing import Annotated, Any, Literal
 
-from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
-from fastapi.responses import (
-    FileResponse,
-    HTMLResponse,
-    JSONResponse,
-    RedirectResponse,
-    StreamingResponse,
-)
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, Response, UploadFile
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from . import __version__
 from .config import Settings
-from .ingest import SUPPORTED
+from .documents import SUPPORTED, DocumentError
+from .evaluate import Question
 from .service import RagService
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-)
-log = logging.getLogger("rag.api")
+log = logging.getLogger(__name__)
 
-STATIC_DIR = Path(__file__).resolve().parent / "static"
-SSE_HEADERS = {
-    "Cache-Control": "no-cache, no-transform",
-    "Connection": "keep-alive",
-    "X-Accel-Buffering": "no",
+STATIC = Path(__file__).resolve().parent / "static"
+COOKIE = "rag_session"
+COOKIE_AGE = 60 * 60 * 24 * 30
+SECURITY_HEADERS = {
+    "Content-Security-Policy": "default-src 'self'; img-src 'self' data:; "
+    "frame-ancestors 'self' https://huggingface.co; base-uri 'none'; form-action 'self'",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",  # keeps ?token= links out of other sites' logs
 }
-TOKEN_COOKIE = "rag_token"
-
-LOGIN_PAGE = """<!DOCTYPE html>
-<html lang="en"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Sign in — Grounded RAG Workbench</title>
-<style>
-  body { margin:0; min-height:100vh; display:flex; align-items:center; justify-content:center;
-         background:#0d1117; color:#e6edf3; font:15px/1.5 -apple-system,"Segoe UI",Roboto,sans-serif; }
-  .card { background:#161b22; border:1px solid #2d3340; border-radius:12px; padding:30px 34px;
-          width:min(360px,92vw); box-shadow:0 12px 40px rgba(0,0,0,.4); }
-  h1 { font-size:17px; margin:0 0 6px; }
-  p.sub { color:#8b949e; font-size:13px; margin:0 0 18px; }
-  input { width:100%; box-sizing:border-box; padding:10px 12px; border-radius:8px;
-          border:1px solid #2d3340; background:#0a0e14; color:#e6edf3; font:14px ui-monospace,Menlo,monospace; }
-  input:focus { outline:none; border-color:#58a6ff; }
-  button { width:100%; margin-top:12px; padding:10px; border:0; border-radius:8px; background:#1f6feb;
-           color:#fff; font:600 14px inherit; cursor:pointer; }
-  button:hover { background:#388bfd; }
-  .err { background:#2d1517; border:1px solid #7a2a26; color:#f85149; font-size:13px;
-         border-radius:8px; padding:8px 11px; margin-bottom:14px; }
-  .hint { color:#8b949e; font-size:12px; margin-top:14px; text-align:center; }
-</style></head><body>
-<div class="card">
-  <h1>🔐 Grounded RAG Workbench</h1>
-  <p class="sub">This deployment is protected. Enter the access token you were given.</p>
-  __ERROR__
-  <form method="post" action="/api/login">
-    <input type="password" name="token" placeholder="access token" autofocus autocomplete="current-password">
-    <button type="submit">Unlock</button>
-  </form>
-  <div class="hint">Organizers: share the link with <code>?token=…</code> to skip this screen.</div>
-</div>
-</body></html>"""
 
 
-def _login_page(error: bool = False) -> str:
-    block = '<div class="err">Invalid token — check for typos and try again.</div>' if error else ""
-    return LOGIN_PAGE.replace("__ERROR__", block)
-
-
-class HistoryMessage(BaseModel):
-    role: str
-    content: str
+class Turn(BaseModel):
+    role: Literal["user", "assistant"]
+    content: str = Field(max_length=20_000)
 
 
 class ChatRequest(BaseModel):
     message: str = Field(min_length=1, max_length=4000)
-    history: list[HistoryMessage] = Field(default_factory=list, max_length=40)
+    history: list[Turn] = Field(default_factory=list, max_length=1000)
     top_k: int | None = Field(default=None, ge=1, le=20)
 
 
 class EvalRequest(BaseModel):
-    questions: list[dict[str, Any]] | None = None
+    questions: list[Question] | None = Field(default=None, max_length=200)
 
 
 class FeedbackRequest(BaseModel):
-    verdict: str
-    message: str = ""
-    answer: str = ""
-    citation_ids: list[int] = Field(default_factory=list)
+    verdict: Literal["up", "down"]
+    message: str = Field(default="", max_length=4000)
+    answer: str = Field(default="", max_length=20_000)
+    citation_ids: list[int] = Field(default_factory=list, max_length=50)
 
 
-async def sse(events: AsyncIterator[dict[str, Any]]) -> AsyncIterator[str]:
-    async for event in events:
-        yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
+def _rag(request: Request) -> RagService:
+    return request.app.state.rag
+
+
+Rag = Annotated[RagService, Depends(_rag)]
+
+
+def _stream(events: AsyncIterator[dict[str, Any]]) -> StreamingResponse:
+    async def lines() -> AsyncIterator[str]:
+        async for event in events:
+            yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
+
+    headers = {"Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no"}
+    return StreamingResponse(lines(), media_type="text/event-stream", headers=headers)
+
+
+def _safe_name(raw: str | None) -> str:
+    """The file name alone, without folders or characters Windows rejects."""
+    name = re.split(r"[\\/]", raw or "")[-1]
+    name = re.sub(r'[\x00-\x1f<>:"|?*]', "_", name).strip()
+    if not name or name.startswith((".", "~$")) or len(name.encode()) > 200:
+        raise HTTPException(400, "That file name can't be used.")
+    if Path(name).suffix.lower() not in SUPPORTED:
+        raise HTTPException(400, f"Unsupported file type. Use {', '.join(SUPPORTED)}.")
+    return name
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
-    settings = settings or Settings.from_env()
+    settings = settings or Settings()
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        service = RagService(settings)
-        service.startup()
-        app.state.rag = service
-        log.info("RagService ready (mock=%s)", settings.mock)
+        app.state.rag = RagService(settings)
+        app.state.rag.startup()
+        log.info("Ready (%s)", "offline" if settings.offline else settings.chat_model)
         yield
+        app.state.rag.close()
 
-    app = FastAPI(
-        title="Grounded RAG Workbench",
-        version="1.0.0",
-        description="Retrieval-augmented generation with page-level citations, "
-        "grounded abstention and a built-in eval harness.",
-        lifespan=lifespan,
-    )
-    app.state.settings = settings
-
-    def service(request: Request) -> RagService:
-        return request.app.state.rag
-
-    # -- optional access control -----------------------------------------
-    access_token = settings.access_token
-
-    def _token_ok(provided: str | None) -> bool:
-        if not access_token or not provided:
-            return False
-        return hmac.compare_digest(provided.encode("utf-8"), access_token.encode("utf-8"))
-
-    def _cookie_secure(request: Request) -> bool:
-        return request.url.scheme == "https"
-
-    @app.middleware("http")
-    async def access_guard(request: Request, call_next):
-        """Protect everything when RAG_ACCESS_TOKEN is configured.
-
-        Accepted credentials (in order): session cookie, X-RAG-Token header,
-        ?token= query parameter (shareable bootstrap link — sets the cookie).
-        """
-        if not access_token:
-            return await call_next(request)
-
-        path = request.url.path
-        if path in ("/api/login", "/api/health"):
-            return await call_next(request)
-
-        provided = (
-            request.cookies.get(TOKEN_COOKIE)
-            or request.headers.get("x-rag-token")
-            or request.query_params.get("token")
-        )
-        if _token_ok(provided):
-            response = await call_next(request)
-            if TOKEN_COOKIE not in request.cookies and _token_ok(
-                request.query_params.get("token")
-            ):
-                response.set_cookie(
-                    TOKEN_COOKIE,
-                    access_token,
-                    httponly=True,
-                    samesite="lax",
-                    secure=_cookie_secure(request),
-                    max_age=60 * 60 * 24 * 30,
-                )
-            return response
-
-        if path == "/":
-            return HTMLResponse(_login_page(error=request.query_params.get("error") == "1"))
-        return JSONResponse({"detail": "Invalid or missing access token"}, status_code=401)
-
-    @app.post("/api/login")
-    def login(request: Request, token: str = Form(...)):
-        if _token_ok(token):
-            response = RedirectResponse(url="/", status_code=303)
-            response.set_cookie(
-                TOKEN_COOKIE,
-                access_token or token,
-                httponly=True,
-                samesite="lax",
-                secure=_cookie_secure(request),
-                max_age=60 * 60 * 24 * 30,
-            )
-            return response
-        return RedirectResponse(url="/?error=1", status_code=303)
-
-    # -- meta ------------------------------------------------------------
-    @app.get("/api/status")
-    def status(request: Request) -> dict[str, Any]:
-        return service(request).status()
+    app = FastAPI(title="Grounded RAG Workbench", version=__version__, lifespan=lifespan)
+    _protect(app, settings)
 
     @app.get("/api/health")
     def health() -> dict[str, str]:
         return {"status": "ok"}
 
-    # -- ingest ----------------------------------------------------------
+    @app.get("/api/status")
+    def status(rag: Rag) -> dict[str, Any]:
+        return {**rag.status(), "version": __version__}
+
+    @app.get("/api/documents")
+    def list_documents(rag: Rag) -> list[dict[str, Any]]:
+        return rag.store.documents()
+
+    @app.get("/api/chunks/{chunk_id}")
+    def chunk(chunk_id: int, rag: Rag) -> dict[str, Any]:
+        found = rag.store.chunks([chunk_id])
+        if not found:
+            raise HTTPException(404, "That passage no longer exists. Its document changed.")
+        return asdict(found[0])
+
     @app.post("/api/ingest")
-    def ingest(request: Request) -> dict[str, Any]:
-        report = service(request).ingest()
-        return report.to_public()
+    def ingest(rag: Rag) -> dict[str, Any]:
+        return asdict(rag.ingest())
 
     @app.post("/api/upload")
-    def upload(request: Request, file: UploadFile = File(...)) -> dict[str, Any]:
-        svc = service(request)
-        name = Path(file.filename or "").name
-        if not name or name.startswith("."):
-            raise HTTPException(status_code=400, detail="Invalid file name")
-        if Path(name).suffix.lower() not in SUPPORTED:
-            raise HTTPException(
-                status_code=400,
-                detail=f"Unsupported type — allowed: {', '.join(sorted(SUPPORTED))}",
-            )
-        settings.data_dir.mkdir(parents=True, exist_ok=True)
-        dest = settings.data_dir / name
-        with dest.open("wb") as out:
-            while chunk := file.file.read(1 << 16):
-                out.write(chunk)
-        report = svc.ingest(paths=[dest])
-        if report.errors:
-            raise HTTPException(status_code=422, detail="; ".join(report.errors))
-        return report.to_public()
-
-    # -- retrieval / chat ------------------------------------------------
-    @app.get("/api/chunks/{chunk_id}")
-    def get_chunk(chunk_id: int, request: Request) -> dict[str, Any]:
-        chunk = service(request).get_chunk(chunk_id)
-        if chunk is None:
-            raise HTTPException(status_code=404, detail="Chunk not found")
-        return chunk
+    def upload(rag: Rag, file: Annotated[UploadFile, File()]) -> dict[str, Any]:
+        name = _safe_name(file.filename)
+        limit = settings.max_upload_mb * 1024 * 1024
+        try:
+            with rag.incoming_file(name) as path:
+                size = 0
+                with path.open("wb") as out:
+                    while block := file.file.read(1 << 20):
+                        size += len(block)
+                        if size > limit:
+                            raise HTTPException(
+                                413, f"The file is larger than {settings.max_upload_mb} MB."
+                            )
+                        out.write(block)
+        except DocumentError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        return {"file": name, **asdict(rag.ingest())}
 
     @app.post("/api/chat")
-    async def chat(payload: ChatRequest, request: Request) -> StreamingResponse:
-        svc = service(request)
-        history = [m.model_dump() for m in payload.history]
-        events = svc.chat_events(payload.message, history)
-        return StreamingResponse(sse(events), media_type="text/event-stream", headers=SSE_HEADERS)
+    async def chat(body: ChatRequest, rag: Rag) -> StreamingResponse:
+        history = [turn.model_dump() for turn in body.history]
+        return _stream(rag.chat_events(body.message, history, body.top_k))
 
-    # -- evaluation ------------------------------------------------------
     @app.post("/api/eval/run")
-    async def eval_run(payload: EvalRequest, request: Request) -> StreamingResponse:
-        svc = service(request)
-        events = svc.eval_events(payload.questions)
-        return StreamingResponse(sse(events), media_type="text/event-stream", headers=SSE_HEADERS)
+    async def eval_run(rag: Rag, body: EvalRequest | None = None) -> StreamingResponse:
+        return _stream(rag.eval_events(body.questions if body else None))
 
-    # -- feedback --------------------------------------------------------
     @app.post("/api/feedback")
-    def feedback(payload: FeedbackRequest, request: Request) -> dict[str, Any]:
-        try:
-            return service(request).add_feedback(
-                payload.verdict, payload.message, payload.answer, payload.citation_ids
-            )
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    def feedback(body: FeedbackRequest, rag: Rag) -> dict[str, Any]:
+        return {"id": rag.store.add_feedback(**body.model_dump())}
 
-    # -- static UI -------------------------------------------------------
-    app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+    app.mount("/static", StaticFiles(directory=STATIC), name="static")
 
     @app.get("/", include_in_schema=False)
     def index() -> FileResponse:
-        return FileResponse(STATIC_DIR / "index.html")
+        return FileResponse(STATIC / "index.html", headers={"Cache-Control": "no-cache"})
 
     return app
 
 
-app = create_app()
+def _protect(app: FastAPI, settings: Settings) -> None:
+    """Security headers for everyone, and a login when RAG_ACCESS_TOKEN is set."""
+    token = settings.token
+    # The cookie holds a value derived from the token, so a leaked cookie can't reveal it.
+    session = hmac.new(token.encode(), b"rag-session", hashlib.sha256).hexdigest() if token else ""
+
+    def same(given: str | None, expected: str) -> bool:
+        return bool(given) and hmac.compare_digest(given.encode(), expected.encode())
+
+    def signed_in(request: Request) -> bool:
+        return same(request.cookies.get(COOKIE), session) or same(
+            request.headers.get("x-rag-token"), token or ""
+        )
+
+    def enter(request: Request) -> Response:
+        response = RedirectResponse("/", status_code=303)
+        secure = request.url.scheme == "https"
+        response.set_cookie(
+            COOKIE, session, max_age=COOKIE_AGE, httponly=True, samesite="lax", secure=secure
+        )
+        return response
+
+    async def answer(request: Request, call_next: Any) -> Response:
+        path = request.url.path
+        open_to_all = path in ("/api/health", "/api/login") or path.startswith("/static/")
+        if not token or open_to_all:
+            return await call_next(request)
+        if path == "/" and same(request.query_params.get("token"), token):
+            return enter(request)  # the redirect also takes the token out of the address bar
+        if signed_in(request):
+            return await call_next(request)
+        if path == "/":
+            return FileResponse(STATIC / "login.html", status_code=401)
+        return JSONResponse({"detail": "Sign in first."}, status_code=401)
+
+    @app.middleware("http")
+    async def guard(request: Request, call_next: Any) -> Response:
+        response = await answer(request, call_next)
+        if not request.url.path.startswith(("/docs", "/redoc")):  # these load from a CDN
+            response.headers.update(SECURITY_HEADERS)
+        return response
+
+    @app.post("/api/login", include_in_schema=False)
+    def login(request: Request, given: Annotated[str, Form(alias="token")] = "") -> Response:
+        if token and same(given.strip(), token):
+            return enter(request)
+        return RedirectResponse("/#wrong", status_code=303)

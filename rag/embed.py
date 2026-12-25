@@ -1,100 +1,72 @@
-"""Embedding providers: OpenAI in production, deterministic hashing offline."""
+"""Embeddings: an OpenAI-compatible API, or a small offline stand-in."""
 
 from __future__ import annotations
 
-import hashlib
-import logging
-import os
-import re
+import zlib
+from typing import Protocol
 
 import numpy as np
 
-log = logging.getLogger(__name__)
+from .config import Settings
+from .text import content_words
 
-_MOCK_DIM = 512
-_BATCH = 100
-_WORD_RE = re.compile(r"[a-z0-9äöüß]{3,}")
-
-
-def _normalize(matrix: np.ndarray) -> np.ndarray:
-    matrix = np.asarray(matrix, dtype=np.float32)
-    norms = np.linalg.norm(matrix, axis=1, keepdims=True)
-    norms[norms == 0] = 1.0
-    return matrix / norms
+BATCH = 100
 
 
-class Embedder:
-    """Interface: embed texts into a row-normalised float32 matrix."""
+class Embedder(Protocol):
+    name: str
+    min_score: float  # cosine below this is noise and is ignored in search
 
-    name: str = "base"
-
-    def embed(self, texts: list[str]) -> np.ndarray:
-        raise NotImplementedError
+    def embed(self, texts: list[str]) -> np.ndarray: ...
 
 
-class OpenAIEmbedder(Embedder):
-    def __init__(self, model: str, api_key: str, base_url: str | None = None) -> None:
+class OpenAIEmbedder:
+    min_score = 0.0
+
+    def __init__(self, settings: Settings) -> None:
         from openai import OpenAI
 
-        self.model = model
-        self.name = f"openai:{model}"
-        self._client = OpenAI(api_key=api_key, base_url=base_url or None)
+        self.model = settings.embed_model
+        self.name = f"openai:{settings.embed_model}"
+        self._client = OpenAI(api_key=settings.key, base_url=settings.base_url, timeout=60)
 
     def embed(self, texts: list[str]) -> np.ndarray:
-        if not texts:
-            return np.zeros((0, 0), dtype=np.float32)
         vectors: list[list[float]] = []
-        for start in range(0, len(texts), _BATCH):
-            batch = texts[start : start + _BATCH]
-            resp = self._client.embeddings.create(model=self.model, input=batch)
-            # API returns data ordered by index; be defensive anyway.
-            data = sorted(resp.data, key=lambda d: d.index)
-            vectors.extend(d.embedding for d in data)
-        return _normalize(np.vstack(vectors))
+        for start in range(0, len(texts), BATCH):
+            response = self._client.embeddings.create(
+                model=self.model, input=texts[start : start + BATCH]
+            )
+            vectors.extend(d.embedding for d in sorted(response.data, key=lambda d: d.index))
+        return _unit(np.array(vectors, dtype=np.float32))
 
 
-class MockEmbedder(Embedder):
-    """Feature-hashing embedder: deterministic, offline, no dependencies.
+class OfflineEmbedder:
+    """Hashes 3-letter and 4-letter pieces of words into a fixed vector.
 
-    Shared words/bigrams land on the same signed bins, so overlapping texts
-    produce positive cosine similarity — enough for retrieval smoke tests.
+    It knows nothing about meaning. It does catch typos and word forms that exact keyword
+    search misses, and it needs no network.
     """
 
-    name = "mock:hash-512"
-
-    @property
-    def dim(self) -> int:
-        return _MOCK_DIM
-
-    def _one(self, text: str) -> np.ndarray:
-        vec = np.zeros(_MOCK_DIM, dtype=np.float32)
-        words = _WORD_RE.findall(text.lower())
-        for word in words:
-            h = int(hashlib.md5(word.encode("utf-8")).hexdigest(), 16)
-            sign = 1.0 if (h >> 9) & 1 else -1.0
-            vec[h % _MOCK_DIM] += sign
-        for a, b in zip(words, words[1:]):
-            h = int(hashlib.md5(f"{a}_{b}".encode("utf-8")).hexdigest(), 16)
-            sign = 1.0 if (h >> 9) & 1 else -1.0
-            vec[h % _MOCK_DIM] += 2.5 * sign
-        if not words:
-            vec[0] = 1.0
-        return vec
+    name = "offline:char-ngrams-1024"
+    min_score = 0.15
+    dim = 1024
 
     def embed(self, texts: list[str]) -> np.ndarray:
-        if not texts:
-            return np.zeros((0, 0), dtype=np.float32)
-        return _normalize(np.vstack([self._one(t) for t in texts]))
+        matrix = np.zeros((len(texts), self.dim), dtype=np.float32)
+        for row, text in zip(matrix, texts, strict=True):
+            for word in content_words(text):
+                padded = f"<{word}>"
+                for n in (3, 4):
+                    for i in range(len(padded) - n + 1):
+                        digest = zlib.crc32(padded[i : i + n].encode())
+                        row[digest % self.dim] += 1.0 if digest & (1 << 20) else -1.0
+        return _unit(np.sign(matrix) * np.sqrt(np.abs(matrix)))
 
 
-def make_embedder(mock: bool, model: str, api_key: str | None, base_url: str | None) -> Embedder:
-    if mock:
-        log.info("Embedder: mock (offline mode)")
-        return MockEmbedder()
-    assert api_key, "api_key required for non-mock embedder"
-    log.info("Embedder: OpenAI %s", model)
-    return OpenAIEmbedder(model=model, api_key=api_key, base_url=base_url)
+def _unit(matrix: np.ndarray) -> np.ndarray:
+    norms = np.linalg.norm(matrix, axis=1, keepdims=True)
+    return matrix / np.where(norms == 0, 1.0, norms)
 
 
-def openai_base_url() -> str | None:
-    return os.environ.get("OPENAI_BASE_URL") or None
+def make_embedder(settings: Settings) -> Embedder:
+    return OfflineEmbedder() if settings.offline else OpenAIEmbedder(settings)

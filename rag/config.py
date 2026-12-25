@@ -1,98 +1,95 @@
-"""Application settings, sourced from environment variables."""
+"""Settings, read from environment variables or a .env file in the project root."""
 
 from __future__ import annotations
 
-import os
-from dataclasses import dataclass
 from pathlib import Path
 
-# Repository root (parent of the `rag` package). All relative paths resolve here
-# so the server behaves identically regardless of the process working directory.
+from pydantic import AliasChoices, Field, SecretStr, field_validator, model_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
 ROOT = Path(__file__).resolve().parent.parent
 
 
-def _env(name: str, default: str) -> str:
-    raw = os.environ.get(name)
-    return default if raw is None or raw == "" else raw
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_prefix="RAG_",
+        env_file=ROOT / ".env",
+        env_file_encoding="utf-8",
+        env_ignore_empty=True,
+        extra="ignore",
+        frozen=True,
+        populate_by_name=True,
+    )
 
+    api_key: SecretStr | None = Field(None, validation_alias=AliasChoices("OPENAI_API_KEY"))
+    base_url: str | None = Field(None, validation_alias=AliasChoices("OPENAI_BASE_URL"))
+    chat_model: str = "gpt-6-luna"
+    embed_model: str = "text-embedding-3-small"
+    reasoning_effort: str | None = None
+    temperature: float | None = None
+    mock: bool | None = None  # None: offline exactly when no key and no base URL is set
 
-def _env_bool(name: str, default: bool) -> bool:
-    raw = os.environ.get(name)
-    if raw is None or raw == "":
-        return default
-    return raw.strip().lower() in {"1", "true", "yes", "on"}
+    data_dir: Path = Path("data")
+    db_path: Path = Path("var/rag.sqlite3")
+    eval_path: Path = Path("eval/questions.json")
+    auto_ingest: bool = True
 
+    top_k: int = Field(5, ge=1, le=20)
+    chunk_chars: int = Field(1200, ge=200, le=20_000)
+    chunk_overlap: int = Field(200, ge=0)
+    max_history: int = Field(8, ge=0, le=40)
+    max_upload_mb: int = Field(25, ge=1, le=500)
 
-def _env_int(name: str, default: int) -> int:
-    raw = os.environ.get(name)
-    if raw is None or raw == "":
-        return default
-    return int(raw)
+    host: str = "127.0.0.1"
+    port: int = Field(8000, ge=1, le=65535)
+    access_token: SecretStr | None = None
 
-
-def _env_float(name: str, default: float) -> float:
-    raw = os.environ.get(name)
-    if raw is None or raw == "":
-        return default
-    return float(raw)
-
-
-def _resolve(path_str: str) -> Path:
-    path = Path(path_str).expanduser()
-    return path if path.is_absolute() else (ROOT / path).resolve()
-
-
-@dataclass(frozen=True)
-class Settings:
-    """Immutable runtime configuration."""
-
-    api_key: str | None
-    openai_base_url: str | None
-    chat_model: str
-    embed_model: str
-    mock: bool
-    data_dir: Path
-    db_path: Path
-    eval_path: Path
-    top_k: int
-    chunk_chars: int
-    chunk_overlap: int
-    max_history: int
-    temperature: float
-    host: str
-    port: int
-    access_token: str | None = None  # None = open access (local/dev)
-    auto_ingest: bool = False  # re-index data/ on startup when index is empty
-
+    @field_validator("api_key", "access_token", mode="before")
     @classmethod
-    def from_env(cls) -> "Settings":
-        api_key = os.environ.get("OPENAI_API_KEY") or None
-        if api_key is not None and api_key.strip() == "":
-            api_key = None
-        # Mock mode is the safe default: it activates automatically when no API
-        # key is configured so the full pipeline works offline (tests, first run).
-        mock = _env_bool("RAG_MOCK", default=api_key is None)
-        if not mock and api_key is None:
-            raise RuntimeError(
-                "OPENAI_API_KEY is required when RAG_MOCK=0. "
-                "Set a key or leave RAG_MOCK unset/1."
-            )
-        return cls(
-            api_key=api_key,
-            openai_base_url=(os.environ.get("OPENAI_BASE_URL") or None) or None,
-            chat_model=_env("RAG_CHAT_MODEL", "gpt-4o-mini"),
-            embed_model=_env("RAG_EMBED_MODEL", "text-embedding-3-small"),
-            mock=mock,
-            data_dir=_resolve(_env("RAG_DATA_DIR", "data")),
-            db_path=_resolve(_env("RAG_DB_PATH", "var/rag.sqlite3")),
-            eval_path=_resolve(_env("RAG_EVAL_PATH", "eval/questions.json")),
-            top_k=_env_int("RAG_TOP_K", 5),
-            chunk_chars=_env_int("RAG_CHUNK_CHARS", 2000),
-            chunk_overlap=_env_int("RAG_CHUNK_OVERLAP", 300),
-            max_history=_env_int("RAG_MAX_HISTORY", 8),
-            temperature=_env_float("RAG_TEMPERATURE", 0.0),
-            host=_env("RAG_HOST", "0.0.0.0"),
-            port=_env_int("RAG_PORT", 8000),
-            access_token=(_env("RAG_ACCESS_TOKEN", "") or None),
-            auto_ingest=_env_bool("RAG_AUTO_INGEST", False),
-        )
+    def _blank_is_unset(cls, value: object) -> object:
+        return value.strip() or None if isinstance(value, str) else value
+
+    @field_validator("data_dir", "db_path", "eval_path")
+    @classmethod
+    def _resolve(cls, path: Path) -> Path:
+        path = path.expanduser()
+        return path if path.is_absolute() else (ROOT / path).resolve()
+
+    @model_validator(mode="after")
+    def _check(self) -> Settings:
+        if self.mock is False and self.api_key is None and self.base_url is None:
+            raise ValueError("OPENAI_API_KEY is required when RAG_MOCK=0")
+        if self.chunk_overlap > self.chunk_chars // 2:
+            raise ValueError("RAG_CHUNK_OVERLAP must be at most half of RAG_CHUNK_CHARS")
+        return self
+
+    @property
+    def offline(self) -> bool:
+        if self.mock is not None:
+            return self.mock
+        return self.api_key is None and self.base_url is None
+
+    @property
+    def key(self) -> str:
+        # Local OpenAI-compatible servers usually ignore the key, but the SDK wants one.
+        return self.api_key.get_secret_value() if self.api_key else "not-needed"
+
+    @property
+    def token(self) -> str | None:
+        return self.access_token.get_secret_value() if self.access_token else None
+
+    @property
+    def sampling(self) -> dict[str, object]:
+        """Optional model parameters. Only sent when they are safe for the target server."""
+        effort, temperature = self.reasoning_effort, self.temperature
+        if self.base_url is None and self.chat_model.startswith("gpt-6-luna"):
+            effort = effort or "none"
+        # GPT-6 rejects temperature unless reasoning is off.
+        if effort == "none" and temperature is None:
+            temperature = 0.0
+        out: dict[str, object] = {}
+        if effort is not None:
+            out["reasoning_effort"] = effort
+        if temperature is not None:
+            out["temperature"] = temperature
+        return out

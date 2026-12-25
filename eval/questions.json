@@ -1,62 +1,50 @@
 [
-  {
-    "id": "q1",
-    "question": "What time does the build session start?",
-    "expect_file": "event_schedule.md",
-    "should_refuse": false
-  },
-  {
-    "id": "q2",
-    "question": "Where exactly is the event located?",
-    "expect_file": "venue_and_rules.md",
-    "should_refuse": false
-  },
-  {
-    "id": "q3",
-    "question": "What should participants bring with them?",
-    "expect_file": "venue_and_rules.md",
-    "should_refuse": false
-  },
-  {
-    "id": "q4",
-    "question": "How long do participants have for their presentations?",
-    "expect_file": "event_schedule.md",
-    "should_refuse": false
-  },
-  {
-    "id": "q5",
-    "question": "Are prizes awarded at this event?",
-    "expect_file": "faq.md",
-    "should_refuse": false
-  },
-  {
-    "id": "q6",
-    "question": "Who organizes the event?",
-    "expect_file": "faq.md",
-    "should_refuse": false
-  },
-  {
-    "id": "q7",
-    "question": "Is prior programming experience required?",
-    "expect_file": "faq.md",
-    "should_refuse": false
-  },
-  {
-    "id": "q8",
-    "question": "Who will win the UEFA Champions League in 2027?",
-    "expect_file": null,
-    "should_refuse": true
-  },
-  {
-    "id": "q9",
-    "question": "What is the weather forecast for Linz tomorrow?",
-    "expect_file": null,
-    "should_refuse": true
-  },
-  {
-    "id": "q10",
-    "question": "What is the airspeed velocity of an unladen swallow?",
-    "expect_file": null,
-    "should_refuse": true
-  }
+  {"id": "d01", "split": "dev", "question": "What is the rated power of the site?", "expect_file": "site_overview.md", "expect_contains": ["20 MW"]},
+  {"id": "d02", "split": "dev", "question": "How long does the performance warranty last?", "expect_file": "warranty_faq.md", "expect_contains": ["15 years"]},
+  {"id": "d03", "split": "dev", "question": "Who can clear a red alarm?", "expect_file": "operator_handbook.pdf", "expect_contains": ["Jonas Reuter"]},
+  {"id": "d04", "split": "dev", "question": "When does the annual inspection take place?", "expect_file": "maintenance_plan.md", "expect_contains": ["September"]},
+  {"id": "d05", "split": "dev", "question": "How many inverters does the site have?", "expect_file": "site_overview.md", "expect_contains": ["8 inverters"]},
+  {"id": "d06", "split": "dev", "question": "What must visitors wear?", "expect_file": "operator_handbook.pdf", "expect_contains": ["helmet"]},
+  {"id": "d07", "split": "dev", "question": "Where is the assembly point?", "expect_file": "operator_handbook.pdf", "expect_contains": ["east gate"]},
+  {"id": "d08", "split": "dev", "question": "How often is the usable capacity measured?", "expect_file": "maintenance_plan.md", "expect_contains": ["six months"]},
+  {"id": "d09", "split": "dev", "question": "What can void the warranty?", "expect_file": "warranty_faq.md", "expect_contains": ["operating limits"]},
+  {"id": "d10", "split": "dev", "question": "What is the weather forecast for tomorrow?", "should_refuse": true},
+  {"id": "d11", "split": "dev", "question": "How much did the site cost to build?", "should_refuse": true},
+  {"id": "d12", "split": "dev", "question": "What is the phone number of the control room?", "should_refuse": true},
+  {"id": "d13", "split": "dev", "question": "Which type of battery cells are installed?", "expect_file": "site_overview.md", "expect_contains": [["LFP", "lithium iron phosphate"]]},
+  {"id": "d14", "split": "dev", "question": "How quickly must the on-call engineer answer?", "expect_file": "operator_handbook.pdf", "expect_contains": ["15 minutes"]},
+  {"id": "d15", "split": "dev", "question": "Who is responsible for warranty claims?", "expect_file": "warranty_faq.md", "expect_contains": ["Mira Solberg"]},
+  {"id": "d16", "split": "dev", "question": "What happens when there is an orange alarm?", "expect_file": "operator_handbook.pdf", "expect_contains": ["out of service"]},
+  {"id": "d17", "split": "dev", "question": "At what voltage does the site connect to the grid?", "expect_file": "site_overview.md", "expect_contains": ["110 kV"]},
+  {"id": "d18", "split": "dev", "question": "How long do new battery modules take to arrive?", "expect_file": "maintenance_plan.md", "expect_contains": ["eight weeks"]},
+  {"id": "d19", "split": "dev", "question": "How does the battery make money?", "expect_file": "site_overview.md", "expect_contains": [["frequency containment reserve", "day-ahead"]]},
+  {"id": "d20", "split": "dev", "question": "Do I have to bring my own safety shoes?", "expect_file": "operator_handbook.pdf", "expect_contains": ["not shoes"]},
+  {"id": "d21", "split": "dev", "question": "How far away should I stay from a burning container?", "expect_file": "operator_handbook.pdf", "expect_contains": ["50 metres"]},
+  {"id": "d22", "split": "dev", "question": "What is the maximum number of cycles per day?", "expect_file": "site_overview.md", "expect_contains": ["1.5"]},
+  {"id": "d23", "split": "dev", "question": "When does the shfit change?", "expect_file": "operator_handbook.pdf", "expect_contains": ["14:00"]},
+  {"id": "d24", "split": "dev", "question": "Wie lange dauert die jährliche Inspektion?", "expect_file": "maintenance_plan.md", "expect_contains": [["three days", "drei Tage"]]},
+  {"id": "d25", "split": "dev", "question": "Who supplied the battery containers?", "should_refuse": true},
+  {"id": "d26", "split": "dev", "question": "How much revenue did the site earn last year?", "should_refuse": true},
+  {"id": "d27", "split": "dev", "question": "What is the salary of a technician?", "should_refuse": true},
+  {"id": "d28", "split": "dev", "question": "How many people work at the site?", "should_refuse": true},
+  {"id": "d29", "split": "dev", "question": "Which insurance company covers the site?", "should_refuse": true},
+  {"id": "d30", "split": "dev", "question": "Is there a second storage site planned?", "should_refuse": true},
+  {"id": "h01", "split": "holdout", "question": "How big is the site in hectares?", "expect_file": "site_overview.md", "expect_contains": ["1.8"]},
+  {"id": "h02", "split": "holdout", "question": "Who makes the trading decisions?", "expect_file": "site_overview.md", "expect_contains": ["Lumen Trading"]},
+  {"id": "h03", "split": "holdout", "question": "How many cooling pumps are kept in the workshop?", "expect_file": "maintenance_plan.md", "expect_contains": [["four", "4"]]},
+  {"id": "h04", "split": "holdout", "question": "What does a red alarm do?", "expect_file": "operator_handbook.pdf", "expect_contains": ["stops the whole site"]},
+  {"id": "h05", "split": "holdout", "question": "When is the control room staffed?", "expect_file": "operator_handbook.pdf", "expect_contains": ["06:00"]},
+  {"id": "h06", "split": "holdout", "question": "Who pays for shipping replacement modules?", "expect_file": "warranty_faq.md", "expect_contains": ["supplier pays"]},
+  {"id": "h07", "split": "holdout", "question": "What should I do first if there is a fire?", "expect_file": "operator_handbook.pdf", "expect_contains": ["Leave the area"]},
+  {"id": "h08", "split": "holdout", "question": "How long does the monthly visit take?", "expect_file": "maintenance_plan.md", "expect_contains": [["four hours", "4 hours"]]},
+  {"id": "h09", "split": "holdout", "question": "Can visitors borrow a helmet?", "expect_file": "operator_handbook.pdf", "expect_contains": ["lends"]},
+  {"id": "h10", "split": "holdout", "question": "What is the minimum guaranteed capacity at the end of the warranty?", "expect_file": "warranty_faq.md", "expect_contains": ["70%"]},
+  {"id": "h11", "split": "holdout", "question": "Within how many days must a claim be sent?", "expect_file": "warranty_faq.md", "expect_contains": ["30 days"]},
+  {"id": "h12", "split": "holdout", "question": "Wer darf einen roten Alarm zurücksetzen?", "expect_file": "operator_handbook.pdf", "expect_contains": ["Jonas Reuter"]},
+  {"id": "h13", "split": "holdout", "question": "What is the site manager's email address?", "should_refuse": true},
+  {"id": "h14", "split": "holdout", "question": "How many cycles has the battery completed so far?", "should_refuse": true},
+  {"id": "h15", "split": "holdout", "question": "When was the last fire at the site?", "should_refuse": true},
+  {"id": "h16", "split": "holdout", "question": "Which company built the substation?", "should_refuse": true},
+  {"id": "h17", "split": "holdout", "question": "What was the result of the latest capacity test?", "should_refuse": true},
+  {"id": "h18", "split": "holdout", "question": "Are drones allowed above the site?", "should_refuse": true}
 ]

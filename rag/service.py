@@ -1,314 +1,261 @@
-"""RagService — orchestrates ingest, retrieval, generation and evaluation."""
+"""Ties the parts together: keeps the index in step with the files, and answers questions."""
 
 from __future__ import annotations
 
-import json
+import asyncio
+import hashlib
 import logging
+import os
 import threading
 import time
+from collections.abc import AsyncIterator, Iterator
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, AsyncIterator
+from typing import Any
 
+from . import documents, evaluate
 from .config import Settings
-from .db import Database
-from .embed import Embedder, make_embedder
-from .generate import Generator, build_context, is_refusal, refusal_reason, verify_support
-from .ingest import drafts_for_file, scan_data_dir
-from .models import Hit, IngestReport
-from .retrieval import HybridIndex
+from .embed import BATCH, make_embedder
+from .generate import AnswerError, ModelAnswerer, OfflineAnswerer, fit_context
+from .retrieval import Hit, HybridSearch
+from .store import Store
+from .text import content_words
+from .verify import could_be_refusal, is_refusal, refusal_reason, verify
 
 log = logging.getLogger(__name__)
 
-_EMBED_BATCH = 64
+
+@dataclass
+class IngestReport:
+    files_scanned: int = 0
+    files_indexed: int = 0
+    files_unchanged: int = 0
+    files_removed: int = 0
+    total_chunks: int = 0
+    duration_ms: int = 0
+    errors: list[str] = field(default_factory=list)
 
 
 class RagService:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
-        self.db = Database(settings.db_path)
-        self.embedder: Embedder = make_embedder(
-            settings.mock, settings.embed_model, settings.api_key, settings.openai_base_url
-        )
-        self.generator = Generator(settings)
-        self.index: HybridIndex | None = None
-        self._lock = threading.RLock()
-        self.last_ingest: dict[str, Any] | None = None
+        self.store = Store(settings.db_path)
+        self.embedder = make_embedder(settings)
+        self.answerer = OfflineAnswerer() if settings.offline else ModelAnswerer(settings)
+        self._ingest_lock = threading.Lock()
+        self._refresh()
 
-    # -- lifecycle -------------------------------------------------------
     def startup(self) -> None:
-        with self._lock:
-            stored_model = self.db.get_meta("embed_model")
-            if stored_model and stored_model != self.embedder.name:
-                log.warning(
-                    "Embedder changed (%s → %s); re-embedding corpus.",
-                    stored_model,
-                    self.embedder.name,
-                )
-                self.db.clear_vectors()
-                self.db.set_meta("embed_model", self.embedder.name)
-            self._embed_pending()
-            self._rebuild_index()
+        if self.settings.auto_ingest:
+            report = self.ingest()
+            log.info("Index ready: %s", asdict(report))
 
-        # Cold-start self-healing (enabled in Docker): free hosts wipe the
-        # SQLite file on redeploy/sleep, so an empty index re-scan data/ once.
-        if self.settings.auto_ingest and (self.index is None or len(self.index) == 0):
-            files = scan_data_dir(self.settings.data_dir)
-            if files:
-                log.info("Empty index — auto-ingesting %d files (RAG_AUTO_INGEST)", len(files))
-                report = self.ingest(files)
-                log.info(
-                    "Auto-ingest done: +%d chunks, %d errors",
-                    report.chunks_added,
-                    len(report.errors),
-                )
+    def close(self) -> None:
+        self.store.close()
 
-        counts = self.db.counts()
-        log.info(
-            "Startup complete: %d files, %d chunks, %d indexed, mock=%s",
-            counts["files"],
-            counts["chunks"],
-            counts["indexed"],
-            self.settings.mock,
+    # -- indexing ----------------------------------------------------------
+
+    def _fingerprint(self, path: Path) -> str:
+        """Changes when the file changes, and when anything that shapes its passages does."""
+        s = self.settings
+        digest = hashlib.sha256(
+            f"{documents.PARSER_VERSION}:{s.chunk_chars}:{s.chunk_overlap}:".encode()
         )
+        digest.update(path.read_bytes())
+        return digest.hexdigest()
 
-    def _embed_pending(self) -> None:
-        """Embed any chunks that are missing vectors (idempotent, batched)."""
-        pending = self.db.pending_vectors()
-        if not pending:
-            return
-        for start in range(0, len(pending), _EMBED_BATCH):
-            batch = pending[start : start + _EMBED_BATCH]
-            vectors = self.embedder.embed([c.text for c in batch])
-            self.db.set_vectors(
-                [(c.id, vectors[i]) for i, c in enumerate(batch)], self.embedder.name
-            )
-        self.db.set_meta("embed_model", self.embedder.name)
-
-    def _rebuild_index(self) -> None:
-        chunks, matrix = self.db.load_index()
-        self.index = HybridIndex(chunks, matrix, self.embedder) if chunks else None
-
-    # -- ingest ----------------------------------------------------------
-    def ingest(self, paths: list[Path] | None = None) -> IngestReport:
-        t0 = time.perf_counter()
+    def ingest(self) -> IngestReport:
+        """Make the index match the data folder: add, update and remove as needed."""
+        started = time.perf_counter()
         report = IngestReport()
-        with self._lock:
-            files = paths if paths is not None else scan_data_dir(self.settings.data_dir)
+        root = self.settings.data_dir
+        with self._ingest_lock:
+            if not root.is_dir():
+                # Possibly an unmounted volume, so keep what is already indexed.
+                report.errors.append("The data folder does not exist.")
+                report.total_chunks = self.store.counts()["chunks"]
+                return report
+
+            known = self.store.fingerprints()
+            files = {p.relative_to(root).as_posix(): p for p in documents.scan(root)}
             report.files_scanned = len(files)
-            seen_files: set[str] = set()
-            drafts = []
-            for path in files:
+
+            for name in known.keys() - files.keys():
+                self.store.remove_document(name)
+                report.files_removed += 1
+
+            for name, path in files.items():
                 try:
-                    file_drafts = drafts_for_file(
-                        path,
-                        chunk_chars=self.settings.chunk_chars,
-                        chunk_overlap=self.settings.chunk_overlap,
-                    )
-                except Exception as exc:  # one bad file must not kill the run
-                    report.errors.append(f"{path.name}: {exc}")
-                    log.exception("Failed to parse %s", path)
-                    continue
-                if file_drafts:
-                    seen_files.add(path.name)
-                drafts.extend(file_drafts)
+                    fingerprint = self._fingerprint(path)
+                    if known.get(name) == fingerprint:
+                        report.files_unchanged += 1
+                        continue
+                    self._index(name, path, fingerprint)
+                    report.files_indexed += 1
+                except (documents.DocumentError, OSError) as exc:
+                    self.store.remove_document(name)  # don't keep answering from an old version
+                    reason = exc if isinstance(exc, documents.DocumentError) else "Can't be read."
+                    report.errors.append(f"{name}: {reason}")
+                    log.warning("Skipped %s: %s", name, exc)
 
-            inserted = self.db.insert_chunks(drafts)
-            report.chunks_added = len(inserted)
-            report.chunks_skipped_duplicate = len(drafts) - len(inserted)
-            report.files_ingested = len(seen_files)
-
+            embedded = 0
             try:
-                self._embed_pending()
-            except Exception as exc:
-                report.errors.append(f"embedding failed (retry on next ingest): {exc}")
-                log.exception("Embedding failed during ingest")
-
-            self._rebuild_index()
-            counts = self.db.counts()
-            report.total_chunks = counts["chunks"]
-            report.index_size = counts["indexed"]
-            report.duration_ms = int((time.perf_counter() - t0) * 1000)
-            self.last_ingest = report.to_public()
+                embedded = self._embed_missing()
+            except Exception:
+                log.exception("Embedding failed")
+                report.errors.append(
+                    "Embedding failed, so search uses keywords only for new text."
+                    " Check the API key, then rescan."
+                )
+            self.store.prune_vectors()
+            if report.files_indexed or embedded or known.keys() != self.store.fingerprints().keys():
+                self._refresh()
+            report.total_chunks = self.store.counts()["chunks"]
+        report.duration_ms = int((time.perf_counter() - started) * 1000)
         return report
 
-    # -- retrieval -------------------------------------------------------
-    def search(self, query: str, top_k: int | None = None) -> list[Hit]:
-        if self.index is None:
-            return []
-        return self.index.search(query, top_k or self.settings.top_k)
+    def _index(self, name: str, path: Path, fingerprint: str) -> None:
+        segments = documents.parse(path)
+        passages = documents.split(
+            segments, max_chars=self.settings.chunk_chars, overlap=self.settings.chunk_overlap
+        )
+        self.store.replace_document(
+            name,
+            fingerprint=fingerprint,
+            pages=max(s.page for s in segments),
+            size=path.stat().st_size,
+            passages=passages,
+        )
 
-    # -- status ----------------------------------------------------------
-    def status(self) -> dict[str, Any]:
-        counts = self.db.counts()
-        return {
-            "files": counts["files"],
-            "chunks": counts["chunks"],
-            "indexed": counts["indexed"],
-            "index_ready": self.index is not None and len(self.index) > 0,
-            "mock": self.settings.mock,
-            "chat_model": "mock" if self.settings.mock else self.settings.chat_model,
-            "embed_model": self.embedder.name,
-            "top_k": self.settings.top_k,
-            "data_dir": str(self.settings.data_dir),
-            "last_ingest": self.last_ingest,
-        }
+    def _embed_missing(self) -> int:
+        missing = self.store.missing_vectors(self.embedder.name)
+        for start in range(0, len(missing), BATCH):  # saved per batch, so a failure can resume
+            batch = missing[start : start + BATCH]
+            matrix = self.embedder.embed([c.indexed_text for c in batch])
+            self.store.save_vectors(self.embedder.name, [c.hash for c in batch], matrix)
+        return len(missing)
 
-    def get_chunk(self, chunk_id: int) -> dict[str, Any] | None:
-        chunk = self.db.get_chunk(chunk_id)
-        if chunk is None:
-            return None
-        return {
-            "id": chunk.id,
-            "file": chunk.file,
-            "page": chunk.page,
-            "section": chunk.section,
-            "text": chunk.text,
-            "n_tokens": chunk.n_tokens,
-        }
+    def _refresh(self) -> None:
+        if isinstance(self.answerer, OfflineAnswerer):
+            self.answerer.learn(self.store.chunks())
+        self._search = HybridSearch(self.store, self.embedder)
 
-    # -- chat ------------------------------------------------------------
-    async def chat_events(
-        self, message: str, history: list[dict[str, str]] | None = None
-    ) -> AsyncIterator[dict[str, Any]]:
-        t0 = time.perf_counter()
-        if self.index is None or len(self.index) == 0:
-            yield {
-                "type": "error",
-                "message": "No documents indexed yet — add files to data/ and press Rescan.",
-            }
-            yield {"type": "end"}
-            return
-
-        hits = self.search(message)
-        context, used = build_context(hits)
-        yield {"type": "retrieval", "hits": [h.to_public() for h in used]}
-
-        if not used:
-            yield {"type": "done", "refused": True, "support": "refused",
-                   "citations": [], "invalid": [], "latency_ms": _ms(t0)}
-            yield {"type": "end"}
-            return
-
-        answer = ""
+    @contextmanager
+    def incoming_file(self, name: str) -> Iterator[Path]:
+        """A temporary path for an upload. It replaces `name` only if it can be parsed."""
+        root = self.settings.data_dir
+        root.mkdir(parents=True, exist_ok=True)
+        target = root / name
+        temporary = root / f".upload-{os.urandom(6).hex()}{target.suffix.lower()}"
         try:
-            async for token in self.generator.stream(message, context, history):
-                answer += token
-                yield {"type": "token", "text": token}
-        except Exception as exc:
-            log.exception("Generation failed")
-            yield {"type": "error", "message": f"Generation failed: {exc}"}
-            yield {"type": "end"}
-            return
+            yield temporary
+            documents.parse(temporary)
+            temporary.replace(target)
+        finally:
+            temporary.unlink(missing_ok=True)
 
-        meta = verify_support(answer, used)
-        refused = is_refusal(answer) or meta["refused"]
-        yield {
-            "type": "done",
-            "refused": refused,
-            "reason": refusal_reason(answer) if refused else None,
-            "support": meta["support"],
-            "citations": meta["citations"],
-            "invalid": meta["invalid"],
-            "latency_ms": _ms(t0),
+    # -- reading -----------------------------------------------------------
+
+    def search(self, query: str, top_k: int | None = None) -> list[Hit]:
+        return self._search.search(query, top_k or self.settings.top_k)
+
+    def status(self) -> dict[str, Any]:
+        s = self.settings
+        return {
+            **self.store.counts(),
+            "offline": s.offline,
+            "chat_model": None if s.offline else s.chat_model,
+            "embed_model": self.embedder.name,
+            "top_k": s.top_k,
+            "max_upload_mb": s.max_upload_mb,
+            "examples": self._examples(),
         }
-        yield {"type": "end"}
 
-    # -- evaluation ------------------------------------------------------
-    def load_questions(self) -> list[dict[str, Any]]:
-        path = self.settings.eval_path
-        if not path.exists():
+    def _examples(self) -> list[str]:
+        """Three questions these documents answer and one they don't, from the eval file."""
+        try:
+            questions = evaluate.load(self.settings.eval_path)
+        except ValueError:
             return []
-        return json.loads(path.read_text(encoding="utf-8"))
+        indexed = self.store.fingerprints().keys()
+        answerable = [q.question for q in questions if indexed & set(q.files)][:3]
+        refused = [q.question for q in questions if q.should_refuse][1:2]
+        return answerable + refused if answerable else []
+
+    # -- answering ---------------------------------------------------------
+
+    async def chat_events(
+        self,
+        message: str,
+        history: list[dict[str, str]] | None = None,
+        top_k: int | None = None,
+    ) -> AsyncIterator[dict[str, Any]]:
+        """retrieval, then token events, then done. Or an error at any point."""
+        started = time.perf_counter()
+        history = history or []
+        try:
+            if not self.store.counts()["chunks"]:
+                yield _error("No documents are indexed yet. Add one, then ask again.")
+                return
+
+            query = _with_context(message, history)
+            hits = fit_context(await asyncio.to_thread(self.search, query, top_k))
+            yield {"type": "retrieval", "hits": [h.to_public() for h in hits]}
+
+            answer = ""
+            sent = 0
+            if hits:
+                async for text in self.answerer.stream(message, hits, history):
+                    answer += text
+                    # Hold text back until it is clear this is not a refusal marker.
+                    if not could_be_refusal(answer):
+                        yield {"type": "token", "text": answer[sent:]}
+                        sent = len(answer)
+                if not answer.strip():
+                    raise AnswerError("The model returned an empty answer. Try again.")
+                if sent < len(answer) and not is_refusal(answer):
+                    yield {"type": "token", "text": answer[sent:]}
+            else:
+                answer = "NOT_IN_DOCS"
+
+            result = verify(answer, hits)
+            yield {
+                "type": "done",
+                **result,
+                "answer": "" if result["refused"] else answer,
+                "reason": refusal_reason(answer) if result["refused"] else None,
+                "latency_ms": int((time.perf_counter() - started) * 1000),
+            }
+        except AnswerError as exc:
+            yield _error(str(exc))
+        except Exception:
+            log.exception("Answering failed")
+            yield _error("Something went wrong on the server. The log has the details.")
 
     async def eval_events(
-        self, questions: list[dict[str, Any]] | None = None
+        self, questions: list[evaluate.Question] | None = None
     ) -> AsyncIterator[dict[str, Any]]:
-        questions = questions or self.load_questions()
-        if not questions:
-            yield {"type": "error", "message": "No evaluation questions configured."}
-            yield {"type": "end"}
+        try:
+            questions = questions or evaluate.load(self.settings.eval_path)
+        except ValueError as exc:
+            log.warning("Bad evaluation file: %s", exc)
+            yield _error(f"{self.settings.eval_path.name} is not a valid question file.")
             return
-
-        rows: list[dict[str, Any]] = []
-        for question in questions:
-            row = await self._eval_one(question)
-            rows.append(row)
-            yield {"type": "row", "row": row}
-
-        answerable = [r for r in rows if not r["should_refuse"]]
-        refused = [r for r in rows if r["should_refuse"]]
-        retrieval_hits = [r for r in answerable if r["retrieved_ok"]]
-        generation_ok = [r for r in rows if r["generation_ok"]]
-        yield {
-            "type": "summary",
-            "total": len(rows),
-            "retrieval_hit_rate": round(len(retrieval_hits) / len(answerable), 3)
-            if answerable
-            else None,
-            "answer_accuracy": round(len(generation_ok) / len(rows), 3) if rows else None,
-            "refusal_accuracy": round(
-                sum(1 for r in refused if r["generation_ok"]) / len(refused), 3
-            )
-            if refused
-            else None,
-        }
-        yield {"type": "end"}
-
-    async def _eval_one(self, question: dict[str, Any]) -> dict[str, Any]:
-        t0 = time.perf_counter()
-        qid = str(question.get("id", "?"))
-        text = str(question.get("question", ""))
-        should_refuse = bool(question.get("should_refuse", False))
-        expect_file = question.get("expect_file")
-
-        hits = self.search(text, self.settings.top_k)
-        context, used = build_context(hits)
-        top_files = list(dict.fromkeys(h.file for h in used))
-
-        if expect_file:
-            retrieved_ok = expect_file in top_files
-        else:
-            retrieved_ok = True
-
-        if used:
-            answer = await self.generator.complete(text, context, [])
-        else:
-            # Nothing retrieved: an answerable question is a retrieval failure;
-            # an unanswerable one is correctly refused without spending tokens.
-            answer = (
-                "NOT_IN_DOCS: No relevant context was retrieved."
-                if should_refuse or not expect_file
-                else ""
-            )
-
-        refused = is_refusal(answer) or not answer
-        if should_refuse:
-            generation_ok = refused
-        else:
-            generation_ok = (not refused) and retrieved_ok and bool(answer)
-
-        return {
-            "id": qid,
-            "question": text,
-            "should_refuse": should_refuse,
-            "expect_file": expect_file,
-            "top_files": top_files,
-            "retrieved_ok": retrieved_ok,
-            "refused": refused,
-            "generation_ok": generation_ok,
-            "latency_ms": _ms(t0),
-            "answer_preview": " ".join(answer.split())[:220],
-        }
-
-    # -- feedback --------------------------------------------------------
-    def add_feedback(
-        self, verdict: str, message: str, answer: str, citation_ids: list[int]
-    ) -> dict[str, Any]:
-        if verdict not in {"up", "down"}:
-            raise ValueError("verdict must be 'up' or 'down'")
-        feedback_id = self.db.add_feedback(verdict, message, answer, citation_ids)
-        return {"ok": True, "id": feedback_id}
+        if not questions:
+            yield _error("There are no evaluation questions yet.")
+            return
+        async for event in evaluate.run(self, questions):
+            yield event
 
 
-def _ms(t0: float) -> int:
-    return int((time.perf_counter() - t0) * 1000)
+def _with_context(message: str, history: list[dict[str, str]]) -> str:
+    """Search with the previous question too when a follow-up is too short to stand alone."""
+    if len(set(content_words(message))) >= 3:
+        return message
+    previous = next((t["content"] for t in reversed(history) if t.get("role") == "user"), "")
+    return f"{message} {previous[:500]}".strip()
+
+
+def _error(message: str) -> dict[str, Any]:
+    return {"type": "error", "message": message}

@@ -1,192 +1,182 @@
----
-title: Grounded RAG Workbench
-emoji: "🔎"
-colorFrom: blue
-colorTo: indigo
-sdk: docker
-app_port: 7860
-pinned: false
----
-
 # Grounded RAG Workbench
 
-A production-style retrieval-augmented generation service with a single-page UI,
-built for the **Codex Community Build: Linz** (Science Park 1, 18 Dec 2026).
+[![CI](https://github.com/AIMLDS7/grounded-rag/actions/workflows/ci.yml/badge.svg)](https://github.com/AIMLDS7/grounded-rag/actions/workflows/ci.yml)
 
-The pitch: **answers you can verify.** Every claim carries a clickable citation
-that opens the exact source chunk with the relevant terms highlighted,
-out-of-scope questions are *refused* instead of hallucinated, and a built-in
-eval harness proves the pipeline works — live.
+Ask questions about your own PDF, Markdown and text files. Every answer cites its sources, and one click shows the exact sentence in the document. If the documents don't contain the answer, the app says so.
 
-```
-PDF/MD/TXT → parse (pymupdf) → chunk (500 tok, overlap) → embed → SQLite
-                                        │
-question → hybrid retrieval (BM25 + cosine, RRF fusion) → top-k context
-         → grounded generation (streamed, cite [n])    → citation verification
-         → UI: answer + source panel + support badge + eval harness
-```
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/ask-dark.png">
+  <img src="docs/ask-light.png" alt="A question about who can clear a red alarm, answered with a citation. The source passage is open beside it with the supporting sentence marked in yellow. An earlier question about building cost was refused because the documents don't cover it.">
+</picture>
 
-## Quickstart
+## Run it
+
+You need Python 3.11 or newer.
 
 ```bash
+git clone https://github.com/AIMLDS7/grounded-rag.git
 cd grounded-rag
-python3 -m venv .venv && source .venv/bin/activate
-pip install -r requirements.txt
-
-# optional sample corpus (markdown docs already live in data/)
-python scripts/make_sample_pdf.py
-
-uvicorn rag.api:app --host 0.0.0.0 --port 8000
-# open http://localhost:8000
+python start.py
 ```
 
-- **No API key needed to start locally:** the service auto-detects a missing
-  `OPENAI_API_KEY` and runs in **mock mode** (offline embeddings + deterministic
-  answers) so the pipeline can be tested without credentials. Mock mode is a
-  demo only; the production Docker image requires a real API key so a public
-  deployment never silently behaves like a chatbot.
-- **With a key** (or the credits provided on site):
+`start.py` creates a virtual environment, installs what is needed, starts the server and opens your browser. It is the same command on Windows, macOS and Linux (where Python may be called `python3`).
+
+The app starts without an API key, in offline mode: it finds the right passage and quotes the sentence that fits best. For written answers, copy `.env.example` to `.env`, add your `OPENAI_API_KEY` and start again. From then on, your questions and the text of your documents are sent to OpenAI.
+
+The `data` folder comes with four sample documents about an invented battery storage site. Swap them for your own files, or add files on the Documents page. The index follows the folder: changed files are read again when the app starts or when you press Rescan, and deleted files disappear from the answers.
+
+## How it works
+
+```mermaid
+flowchart LR
+    F[Files] --> P[Passages with page and heading]
+    P --> K[(Keyword index)]
+    P --> V[(Embeddings)]
+    Q[Question] --> S[Search both, merge by rank]
+    K --> S
+    V --> S
+    S --> A[Answer with citations]
+    A --> C[Check each sentence against its source]
+    C --> U[Answer beside the marked source]
+```
+
+Search uses two methods because they fail differently. Keywords (BM25) find names, codes and numbers. Embeddings find the same idea in other words. Reciprocal Rank Fusion merges the two lists.
+
+After the answer is written, each sentence is checked on its own. Does it cite a source that exists? Do all its numbers appear in that source, and at least half of its content words? A sentence that fails gets a dashed underline and a note saying what is missing.
+
+The check compares words and figures, so it catches an invented number or a citation that points to the wrong place. It can't catch a sentence that uses the right words to say the opposite, and it may flag a correct answer written in another language than its source. That is why the source is always one click away.
+
+Everything is stored in one SQLite file: text, keyword index, embeddings and feedback. Embeddings are saved per passage, so editing one paragraph of a long file pays for one new embedding.
+
+## Evaluation
+
+`eval/questions.json` holds 48 questions with known answers. Fifteen of them can't be answered from the documents and must be refused. Run them on the Evaluation page or in a terminal:
 
 ```bash
-export OPENAI_API_KEY=sk-...
-uvicorn rag.api:app --host 0.0.0.0 --port 8000
+python -m rag eval
 ```
 
-## Usage
+These are the offline scores for the sample documents:
 
-1. Drop your PDFs / Markdown / TXT files into `data/` (or use **⬆ Upload**).
-2. Press **↻ Rescan** — chunks appear in the header pill.
-3. Ask questions. Click `[1]` chips to open the source with highlights.
-4. Open the **Eval harness** tab → **▶ Run eval** to score retrieval hit-rate,
-   answer accuracy and refusal accuracy from `eval/questions.json`.
+| Questions | Correct | Answers right | Refusals right | Source found |
+|---|---:|---:|---:|---:|
+| Development (30) | 70% | 57% | 100% | 100% |
+| Held out (18) | 67% | 58% | 83% | 100% |
 
-## Configuration
+The held-out questions were written before the last round of tuning and scored once after it. Search found a right document for every question. Most of the misses are refusals: offline mode only matches words, so a paraphrase or a question in German defeats it, and it is tuned to refuse sooner than guess. The model path is tested against a stand-in server but has not been scored with a real model yet. Add a key and run the same command to get your own numbers.
 
-All settings come from environment variables (see `.env.example`):
+For your own documents, replace the questions. Every entry in `expect_contains` has to appear in the answer, and a nested list accepts any one of its items:
 
-| Variable | Default | Purpose |
+```json
+[
+  {"id": "q1", "question": "Who can clear a red alarm?", "expect_file": "operator_handbook.pdf", "expect_contains": ["Jonas Reuter"]},
+  {"id": "q2", "question": "What is the site manager's email address?", "should_refuse": true}
+]
+```
+
+Answers that people mark as wrong can become test questions too. `python -m rag feedback` prints them in this format, ready for you to fill in the right answer.
+
+## Settings
+
+Set these in `.env` or as environment variables. All of them are optional.
+
+| Variable | Default | What it does |
 |---|---|---|
-| `OPENAI_API_KEY` | – | enables real mode; unset ⇒ mock mode |
-| `OPENAI_BASE_URL` | – | alternate API endpoint (proxies/gateways) |
-| `RAG_CHAT_MODEL` | `gpt-4o-mini` | answer model |
-| `RAG_EMBED_MODEL` | `text-embedding-3-small` | embedding model |
-| `RAG_MOCK` | auto | `1` forces offline mode, `0` requires a key |
-| `RAG_TOP_K` | `5` | retrieval depth |
-| `RAG_CHUNK_CHARS` | `2000` | chunk budget (~500 tokens) |
-| `RAG_CHUNK_OVERLAP` | `300` | boundary overlap between chunks |
-| `RAG_DATA_DIR` | `data` | corpus directory (scanned recursively) |
-| `RAG_DB_PATH` | `var/rag.sqlite3` | SQLite database (vectors stored inline) |
-| `RAG_EVAL_PATH` | `eval/questions.json` | eval question set |
-| `RAG_ACCESS_TOKEN` | – | when set: login page / `?token=` / `X-RAG-Token` required |
+| `OPENAI_API_KEY` | | Turns on written answers and real embeddings |
+| `OPENAI_BASE_URL` | | Another OpenAI-compatible server, for example a local one |
+| `RAG_CHAT_MODEL` | `gpt-6-luna` | Model that writes the answers |
+| `RAG_EMBED_MODEL` | `text-embedding-3-small` | Model for embeddings; the index updates itself when you change it |
+| `RAG_REASONING_EFFORT` | `none` for `gpt-6-luna` | Passed to the model when set |
+| `RAG_TEMPERATURE` | `0` without reasoning | Passed to the model when set |
+| `RAG_MOCK` | | `1` forces offline mode even with a key |
+| `RAG_ACCESS_TOKEN` | | Requires a login |
+| `RAG_DATA_DIR` | `data` | Folder with your documents, including subfolders |
+| `RAG_DB_PATH` | `var/rag.sqlite3` | Where the index is stored |
+| `RAG_EVAL_PATH` | `eval/questions.json` | Evaluation questions |
+| `RAG_AUTO_INGEST` | `1` | Updates the index at startup |
+| `RAG_TOP_K` | `5` | Passages given to each answer |
+| `RAG_CHUNK_CHARS` | `1200` | Longest passage, in characters |
+| `RAG_CHUNK_OVERLAP` | `200` | Text repeated between neighbouring passages |
+| `RAG_MAX_HISTORY` | `8` | Earlier messages the model sees |
+| `RAG_MAX_UPLOAD_MB` | `25` | Largest upload |
+| `RAG_HOST`, `RAG_PORT` | `127.0.0.1`, `8000` | Address of the local server |
+
+## Put it online
+
+Set `RAG_ACCESS_TOKEN` first. Without it, anyone who finds the address can upload files and spend your API credit. To let someone in without typing the token, send them `https://your-address/?token=YOUR_TOKEN`.
+
+### Docker
+
+```bash
+docker build -t grounded-rag .
+docker run -p 7860:7860 -e RAG_ACCESS_TOKEN=choose-a-long-one -e OPENAI_API_KEY=sk-... grounded-rag
+```
+
+Uploads and the index live inside the container. Mount volumes at `/app/data` and `/app/var` to keep them, and make both writable for user 1000.
+
+### Render
+
+Choose New, then Blueprint, and pick this repository. `render.yaml` does the rest and generates an access token, which you'll find under Environment. Free instances sleep after 15 minutes without visitors and take about a minute to wake. They also lose uploaded files when they restart, so commit the documents you want to keep to `data`.
+
+### Hugging Face Spaces
+
+The image runs there as a Docker Space, which needed a paid plan in December 2026. Put this at the very top of the README in the Space:
+
+```yaml
+---
+title: Grounded RAG Workbench
+sdk: docker
+app_port: 7860
+---
+```
 
 ## API
 
-| Method | Path | Description |
-|---|---|---|
-| `GET` | `/api/status` | corpus stats, model info, index readiness |
-| `POST` | `/api/ingest` | rescan `data/` and index new content |
-| `POST` | `/api/upload` | upload a single file, then ingest it |
-| `POST` | `/api/chat` | SSE stream: `retrieval` → `token`* → `done` |
-| `GET` | `/api/chunks/{id}` | full chunk text (source viewer) |
-| `POST` | `/api/eval/run` | SSE stream of eval rows + summary |
-| `POST` | `/api/feedback` | 👍/👎 log (`up`/`down`) |
-| `GET` | `/api/health` | liveness probe |
+| Method and path | What it does |
+|---|---|
+| `POST /api/chat` | Answers a question as an event stream: `retrieval`, `token`, then `done` or `error` |
+| `POST /api/eval/run` | Runs the evaluation as an event stream |
+| `POST /api/upload` | Adds one file |
+| `POST /api/ingest` | Brings the index up to date with the folder |
+| `GET /api/documents` | Lists the indexed files |
+| `GET /api/chunks/{id}` | Returns one passage |
+| `POST /api/feedback` | Saves `up` or `down` for an answer |
+| `GET /api/status` | Counts, model and mode |
+| `GET /api/health` | For uptime checks; never needs a token |
 
-Interactive docs at `/docs`.
+With an access token set, send it in the `X-RAG-Token` header. Full request formats are at `/docs` while the app is running.
 
-## Design decisions
-
-- **Hybrid retrieval (BM25 + dense) fused with Reciprocal Rank Fusion** —
-  no score calibration needed, strong on both keyword and semantic queries.
-- **Vectors live in SQLite as float32 blobs**, not a sidecar array file —
-  one source of truth, crash-safe, no desynchronisation possible.
-- **Citation verification** parses every `[n]` in the answer, checks it maps to
-  a real context block, and measures content-word overlap with the source to
-  classify the answer `fully_supported` / `partially_supported` / `uncited`.
-- **Abstention contract:** the system prompt forces a `NOT_IN_DOCS:` prefix
-  when context is insufficient; the UI renders it as a refusal card instead of
-  showing raw model output.
-- **Mock mode** (feature-hashing embeddings + rule-based answers) keeps tests
-  hermetic and lets you demo the full flow before any credits arrive.
-
-## Going live (public URL)
-
-The repo ships everything a host needs: `Dockerfile`, `.dockerignore`,
-`render.yaml`, a GitHub → Hugging Face sync workflow, and optional
-access-token auth (`RAG_ACCESS_TOKEN`).
-
-> **Step-by-step, click-by-click path for this repo → see [`DEPLOY.md`](DEPLOY.md).**
-
-**Always set `RAG_ACCESS_TOKEN`** on a public host — without it anyone with the
-link can upload files and spend your OpenAI credits. Share the login-skipping
-link: `https://<your-host>/?token=<RAG_ACCESS_TOKEN>`.
-
-### Option A — Hugging Face Spaces (free)
-
-1. Create a repo on GitHub with this project (or use the HF web editor).
-2. On huggingface.co → **New Space** → SDK **Docker** → point it at the repo.
-3. Space → **Settings → Variables and secrets**:
-   - `RAG_ACCESS_TOKEN` = a long random string (secret)
-   - `OPENAI_API_KEY` = your key (secret, required for the production image)
-4. Push. The build starts automatically; the app is served on
-   `https://<user>-<space>.hf.space` on port **7860** (the Dockerfile default).
-
-Corpus: commit files into `data/` in the repo, or upload through the UI after
-deploy (re-uploads are lost when the Space rebuilds).
-
-### Option B — Render (free tier)
-
-1. Push the repo to GitHub → render.com → **New → Blueprint** → select the repo.
-2. Render reads `render.yaml`: Docker runtime, `/api/health` check, generated
-   `RAG_ACCESS_TOKEN`.
-3. Add `OPENAI_API_KEY` in the dashboard (secret) when you want real answers.
-4. Your app lands on `https://<name>.onrender.com`. Free instances spin down
-   after inactivity — first wake-up takes ~30 s.
-
-### Local backup at the event
+## Development
 
 ```bash
-./start.sh          # one command: venv + deps + server + browser
+pip install -r requirements-dev.txt
+python -m pytest
+ruff check .
+python -m rag ask "Who can clear a red alarm?"
 ```
 
-If the public host is down at the venue, run this on your laptop and share
-`http://<your-ip>:8000` with people on the same network.
-
-## Tests
-
-```bash
-pytest
-```
-
-Covers chunking/overlap/dedupe, citation parsing & support verification,
-hybrid retrieval fusion, config resolution, and the HTTP surface end-to-end
-(SSE chat, eval, ingest idempotency, upload validation).
-
-## Event-day checklist
-
-- [ ] `pip install -r requirements.txt` done, tests green *before* the event
-- [ ] Real corpus dropped into `data/`, `eval/questions.json` rewritten for it
-- [ ] `OPENAI_API_KEY` exported (or rely on on-site credits)
-- [ ] Server started, **↻ Rescan** once, eval run once — baseline numbers known
-- [ ] Demo path rehearsed: hard question → click citation → refusal → eval
-
-## Repo layout
+CI runs the tests on Linux and Windows, builds the Docker image, and fails if the offline scores drop.
 
 ```
-grounded-rag/
-├── rag/
-│   ├── api.py        # FastAPI routes + SSE + static mount
-│   ├── service.py    # orchestration: ingest / search / chat / eval
-│   ├── retrieval.py  # BM25 + cosine + RRF fusion
-│   ├── generate.py   # grounded prompts, citations, support verification
-│   ├── embed.py      # OpenAI embedder + offline mock embedder
-│   ├── ingest.py     # PDF/MD/TXT parsing
-│   ├── chunking.py   # overlap chunking, hashing, content words
-│   ├── db.py         # SQLite (chunks + vectors + feedback + meta)
-│   ├── config.py     # env-driven settings
-│   └── static/index.html  # chat UI, source viewer, eval panel
-├── eval/questions.json    # 7 answerable + 3 must-refuse questions
-├── data/                  # your corpus (markdown sample included)
-├── scripts/make_sample_pdf.py
-└── tests/                 # chunking, citations, retrieval, API, config
+rag/
+  config.py      settings
+  documents.py   reads files and splits them into passages
+  store.py       SQLite: passages, keyword index, embeddings, feedback
+  embed.py       embeddings, online and offline
+  retrieval.py   search and rank fusion
+  generate.py    writes answers with a model, or by quoting
+  verify.py      checks each sentence against its source
+  evaluate.py    scores the evaluation questions
+  service.py     ties these together
+  api.py         HTTP, login, uploads
+  __main__.py    command line
+  static/        web interface: plain HTML, CSS and JavaScript, no build step
 ```
+
+## Limits
+
+- Scanned PDFs need OCR first. The app tells you when a file has no text.
+- Tables and columns in PDFs come out as plain lines, so check figures from tables against the original.
+- Search keeps all embeddings in memory. In a test with 20,000 passages in offline mode, a search took about 11 ms on two CPU cores. Far beyond that, use a vector database.
+- There is one shared set of documents and one shared token. It has no user accounts.
+- The fonts, Atkinson Hyperlegible Next and Literata, are included under the SIL Open Font License.
