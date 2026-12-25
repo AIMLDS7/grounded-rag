@@ -4,6 +4,7 @@
 
 <h1>Grounded RAG Workbench</h1>
 
+[![Live demo](https://img.shields.io/badge/Live_demo-open-ffe25a?labelColor=1a2140)](https://aimlds7.github.io/grounded-rag/)
 [![CI](https://github.com/AIMLDS7/grounded-rag/actions/workflows/ci.yml/badge.svg)](https://github.com/AIMLDS7/grounded-rag/actions/workflows/ci.yml)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![FastAPI](https://img.shields.io/badge/FastAPI-009688?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
@@ -11,13 +12,15 @@
 [![Docker](https://img.shields.io/badge/Docker-2496ED?logo=docker&logoColor=white)](#docker)
 [![License: MIT](https://img.shields.io/badge/License-MIT-1a2140)](LICENSE)
 
-[Run it](#run-it) · [How it works](#how-it-works) · [Design decisions](#design-decisions) · [Evaluation](#evaluation) · [Put it online](#put-it-online) · [API](#api) · [Limits](#limits)
+[Live demo](https://aimlds7.github.io/grounded-rag/) · [Run it](#run-it) · [How it works](#how-it-works) · [Design decisions](#design-decisions) · [Evaluation](#evaluation) · [Put it online](#put-it-online) · [API](#api) · [Limits](#limits)
 
 </div>
 
 Ask questions about your own PDF, Markdown and text files. Every answer cites its sources, and one click shows the exact sentence in the document. If the documents don't contain the answer, the app says so.
 
 Language models write fluent answers whether or not the facts are there. This app checks each sentence of an answer against the passage it cites, shows you both side by side, and measures how often it gets things right.
+
+**[Try it in your browser](https://aimlds7.github.io/grounded-rag/).** There is nothing to install, and files you add stay on your computer. The demo quotes your documents word for word; written answers need the full app and an API key.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/ask-dark.png">
@@ -143,7 +146,7 @@ Set these in `.env` or as environment variables. All of them are optional.
 
 ### GitHub Pages
 
-The offline mode can run without any server. `demo/build.py` packs the same Python code and the same interface into a static site, and [Pyodide](https://pyodide.org) runs it inside the visitor's browser. Files a visitor adds stay on their computer and are gone after a reload.
+The offline mode can run without any server. `demo/build.py` packs the same Python code and the same interface into a static site, and [Pyodide](https://pyodide.org) runs it inside the visitor's browser. Files a visitor adds stay on their computer and are gone after a reload. This repository's demo is at [aimlds7.github.io/grounded-rag](https://aimlds7.github.io/grounded-rag/).
 
 In your fork, open Settings, then Pages, and choose GitHub Actions as the source. Then run the Demo workflow on the Actions tab. After that it updates with every push to `main`. To try it on your own computer:
 
